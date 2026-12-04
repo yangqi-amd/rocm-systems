@@ -749,7 +749,9 @@ function(rccl_standalone_setup)
   check_cxx_source_compiles("
     #include <hip/hip_runtime_api.h>
     int main() {
-      hipMemLocationType t = hipMemLocationTypeHost;
+      hipMemLocationType t = hipMemLocationTypeHostNuma;
+      t = hipMemLocationTypeHost;
+      t = hipMemLocationTypeHostNumaCurrent;
       (void)t;
       return 0;
     }
@@ -1293,18 +1295,6 @@ rccl_add_unit_micro_binary(rccl-UnitTestsMicroCpuset cpuset-test.cc
 
 include("${CMAKE_CURRENT_LIST_DIR}/algorithms/dda/host_tests.cmake")
 
-include("${CMAKE_CURRENT_LIST_DIR}/rma/host_tests.cmake")
-
-# ---------------------------------------------------------------------------
-# rccl-UnitTestsMicroDebug -- src/debug.cc
-# ---------------------------------------------------------------------------
-rccl_add_unit_micro_binary(rccl-UnitTestsMicroDebug debug-test.cc
-  OBJECT_PREFIX rccl-root-obj)
-target_compile_definitions(rccl-UnitTestsMicroDebug PRIVATE
-  DEBUG_CC_PATH="${RCCL_HOST_HIPIFY_DIR}/src/debug.cc")
-
-include("${CMAKE_CURRENT_LIST_DIR}/scheduler/host_tests.cmake")
-
 # In-build, RCCL_CUMEM_DMABUF_EXPORT_SUPPORTED arrives with rccl's own compile definitions; standalone
 # repeats the top-level probe, so rocmwrap.h's NCCL_CUMEM_DMABUF_EXPORT_GATE matches what rccl compiles.
 set(_MICRO_DMABUF_EXPORT_DEF "")
@@ -1320,6 +1310,18 @@ if(NOT BUILD_TESTS)
     set(_MICRO_DMABUF_EXPORT_DEF RCCL_CUMEM_DMABUF_EXPORT_SUPPORTED)
   endif()
 endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/rma/host_tests.cmake")
+
+# ---------------------------------------------------------------------------
+# rccl-UnitTestsMicroDebug -- src/debug.cc
+# ---------------------------------------------------------------------------
+rccl_add_unit_micro_binary(rccl-UnitTestsMicroDebug debug-test.cc
+  OBJECT_PREFIX rccl-root-obj)
+target_compile_definitions(rccl-UnitTestsMicroDebug PRIVATE
+  DEBUG_CC_PATH="${RCCL_HOST_HIPIFY_DIR}/src/debug.cc")
+
+include("${CMAKE_CURRENT_LIST_DIR}/scheduler/host_tests.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/gin/host_tests.cmake")
 

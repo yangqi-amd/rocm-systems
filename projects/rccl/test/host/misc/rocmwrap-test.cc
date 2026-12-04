@@ -221,6 +221,14 @@ protected:
     };
   }
 
+  static void SetHostNumaId(int value) {
+    g_hipDeviceGetAttribute = [value](int* pi, hipDeviceAttribute_t attr, int) {
+      if (attr != hipDeviceAttributeHostNumaId) return hipErrorInvalidValue;
+      *pi = value;
+      return hipSuccess;
+    };
+  }
+
   static void SetVmmAttribute(int value) {
     g_hipDeviceGetAttribute = [value](int* pi, hipDeviceAttribute_t attr, int) {
       if (attr != hipDeviceAttributeVirtualMemoryManagementSupported) return hipErrorInvalidValue;
@@ -675,10 +683,12 @@ TEST_F(RocmwrapMicrotest, CuMemHostEnable_ReturnsTheCachedValue) {
 // must not leave that failure as the thread's HIP last error for the application to read later.
 TEST_F(RocmwrapMicrotest, CuMemHostEnable_FailedHostProbeFallsBackAndClearsTheLastError) {
   g_params["CUMEM_HOST_ENABLE"] = 1;
+  SetHostNumaId(-1);
   StickyHipLastError lastError;
   g_hipMemCreate = [&](hipMemGenericAllocationHandle_t*, size_t, const hipMemAllocationProp* prop,
                        unsigned long long) {
-    EXPECT_EQ(prop->location.type, hipMemLocationTypeHost);
+    EXPECT_EQ(prop->location.type, hipMemLocationTypeHostNuma);
+    EXPECT_EQ(prop->location.id, 0) << "no host NUMA node falls back to node 0";
     return lastError.Fail(hipErrorNotSupported);
   };
   EXPECT_EQ(ncclCuMemHostEnable(), 0);
@@ -688,8 +698,60 @@ TEST_F(RocmwrapMicrotest, CuMemHostEnable_FailedHostProbeFallsBackAndClearsTheLa
 
 TEST_F(RocmwrapMicrotest, CuMemHostEnable_WorkingHostProbeEnablesAndReleasesTheHandle) {
   g_params["CUMEM_HOST_ENABLE"] = 1;
+  g_hipGetDevice = [](int* d) {
+    *d = 3;
+    return hipSuccess;
+  };
+  int queriedDevice = -1;
+  g_hipDeviceGetAttribute = [&](int* pi, hipDeviceAttribute_t attr, int dev) {
+    if (attr != hipDeviceAttributeHostNumaId) return hipErrorInvalidValue;
+    queriedDevice = dev;
+    *pi = 1;
+    return hipSuccess;
+  };
+  int probedNode = -1;
+  auto create = g_hipMemCreate;
+  g_hipMemCreate = [&](hipMemGenericAllocationHandle_t* h, size_t size, const hipMemAllocationProp* prop,
+                       unsigned long long flags) {
+    EXPECT_EQ(prop->location.type, hipMemLocationTypeHostNuma);
+    probedNode = prop->location.id;
+    return create(h, size, prop, flags);
+  };
   EXPECT_EQ(ncclCuMemHostEnable(), 1);
+  EXPECT_EQ(queriedDevice, 3) << "the node must come from the current device";
+  EXPECT_EQ(probedNode, 1);
   EXPECT_EQ(defaultVmm_.calls, (std::vector<std::string>{"granularity", "create", "release"}));
+}
+
+// A failed host NUMA id query turns host cuMem off for good, before any allocation is tried.
+TEST_F(RocmwrapMicrotest, CuMemHostEnable_HostNumaQueryFailureReportsDisabled) {
+  g_params["CUMEM_HOST_ENABLE"] = 1;
+  StickyHipLastError lastError;
+  g_hipDeviceGetAttribute = [&](int*, hipDeviceAttribute_t, int) { return lastError.Fail(hipErrorInvalidDevice); };
+  EXPECT_EQ(ncclCuMemHostEnable(), 0);
+  EXPECT_EQ(ncclCumemHostEnable, 0);
+  EXPECT_EQ(ncclCuMemHostEnable(), 0) << "a later call must not see host cuMem enabled";
+  EXPECT_EQ(lastError.pending, hipSuccess);
+  EXPECT_TRUE(defaultVmm_.calls.empty());
+}
+
+// A runtime that declares HostNuma but rejects it gets host cuMem off; no Host retry, no WARN.
+TEST_F(RocmwrapMicrotest, CuMemHostEnable_RejectedHostNumaReportsDisabled) {
+  g_params["CUMEM_HOST_ENABLE"] = 1;
+  SetHostNumaId(1);
+  StickyHipLastError lastError;
+  std::vector<std::pair<hipMemLocationType, int>> probed;
+  g_hipMemGetAllocationGranularity = [&](size_t*, const hipMemAllocationProp* prop,
+                                         hipMemAllocationGranularity_flags) {
+    probed.push_back({prop->location.type, prop->location.id});
+    return lastError.Fail(hipErrorInvalidValue);
+  };
+  EXPECT_EQ(ncclCuMemHostEnable(), 0);
+  EXPECT_EQ(ncclCuMemHostEnable(), 0);
+  EXPECT_EQ(probed, (std::vector<std::pair<hipMemLocationType, int>>{{hipMemLocationTypeHostNuma, 1}}));
+  EXPECT_EQ(lastError.pending, hipSuccess) << "the rejected probe left a HIP last error behind";
+  EXPECT_FALSE(Logged(NCCL_LOG_WARN, ""));
+  EXPECT_TRUE(Logged(NCCL_LOG_INFO, "cuMem host allocations do not appear to be working"));
 }
 #endif
 

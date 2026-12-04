@@ -252,22 +252,38 @@ int ncclCuMemHostEnable() {
       size_t granularity = 0;
       size_t size;
       CUmemGenericAllocationHandle handle;
+      int cpuNumaNodeId = -1;
       CUDACHECK(cudaGetDevice(&cudaDev));
-      // HIP rejects HostNuma; probe with Host to match alloc.h's ncclCuMemHostAlloc.
-      prop.location.type = hipMemLocationTypeHost;
+      // ncclCuMemHostAlloc fails without the node, so a failed query disables host cuMem like a failed probe.
+      if (CUPROBE(hipDeviceGetAttribute(&cpuNumaNodeId, hipDeviceAttributeHostNumaId, cudaDev)) != hipSuccess) {
+        INFO(NCCL_INIT, "cuMem host allocations disabled: host NUMA node query failed for device %d", cudaDev);
+        ncclCumemHostEnable = 0;
+        return ncclCumemHostEnable;
+      }
+      if (cpuNumaNodeId < 0) cpuNumaNodeId = 0;
+      // Probe the HostNuma location ncclCuMemHostAlloc uses; a runtime that declares it but rejects it falls back.
+      prop.location.type = hipMemLocationTypeHostNuma;
+#if defined(HIP_VMM_UNCACHED_MEMORY)
+      prop.type = hipMemAllocationTypeUncached;
+#else
       prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+#endif
       prop.requestedHandleTypes = ncclCuMemHandleType;
-      // HIP/CLR requires host id to be 0. cpuNumaNodeId can exceed GPU count and fail.
-      prop.location.id = 0;  // ignored on the Host path
-      CUCHECK(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
-      size = 1;
-      ALIGN_SIZE(size, granularity);
-      if (CUPROBE(cuMemCreate(&handle, size, &prop, 0)) != CUDA_SUCCESS) {
-        INFO(NCCL_INIT, "cuMem host allocations do not appear to be working; falling back to a /dev/shm/ based "
-                        "implementation. This could be due to the container runtime disabling NUMA support. "
-                        "To disable this warning, set NCCL_CUMEM_HOST_ENABLE=0");
+      prop.location.id = cpuNumaNodeId;
+      hipError_t probe = CUPROBE(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+      if (probe == hipSuccess) {
+        size = 1;
+        ALIGN_SIZE(size, granularity);
+        probe = CUPROBE(cuMemCreate(&handle, size, &prop, 0));
+      }
+      if (probe != hipSuccess) {
+        INFO(NCCL_INIT, "cuMem host allocations do not appear to be working (HostNuma id %d, device %d); falling "
+                        "back to a /dev/shm/ based implementation. This could be due to the container runtime "
+                        "disabling NUMA support. To disable this warning, set NCCL_CUMEM_HOST_ENABLE=0",
+             cpuNumaNodeId, cudaDev);
         ncclCumemHostEnable = 0;
       } else {
+        INFO(NCCL_INIT, "cuMem host probe passed with HostNuma id %d (device %d)", cpuNumaNodeId, cudaDev);
         CUCHECK(cuMemRelease(handle));
       }
     }
