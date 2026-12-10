@@ -1203,9 +1203,21 @@ void CommandProcessor::set_xcd_topology(uint32_t rank, std::vector<CommandProces
 
 void CommandProcessor::set_scratch_slots_per_cu(uint32_t slots) {
   configured_scratch_slots_per_cu_ = std::max(slots, 1u);
+  layout_scratch_ids();
+}
+
+void CommandProcessor::layout_scratch_ids() {
+  uint32_t ids = configured_scratch_slots_per_cu_;
+  if (ids == 0) {
+    for (const ComputeUnitCore *cu : cus_) {
+      ids = std::max(ids, cu->num_wf_slots());
+    }
+  }
   scratch_waves_per_se_ = 1;
   for (ComputeUnitCore *cu : cus_) {
-    cu->set_scratch_slots_per_cu(configured_scratch_slots_per_cu_);
+    if (cu->scratch_ids_per_cu() != ids) {
+      cu->set_scratch_slots_per_cu(ids);
+    }
     scratch_waves_per_se_ =
         std::max(scratch_waves_per_se_, cu->scratch_scoreboard_base() + cu->scratch_slots_per_cu());
   }
@@ -1392,6 +1404,10 @@ std::optional<uint32_t> CommandProcessor::kernel_wave_sgprs(IsaFamily arch, uint
   // The fixed allocation on targets without an encoded count is 106 SGPRs.
   uint32_t sgprs =
       (gran != 0 || isa_properties(arch).descriptor_sgpr_count_encoded) ? (gran + 1) * 8 : 106;
+  if (entry.wgp_mode) {
+    // WGP placement must check the full wave register request against each half.
+    return sgprs;
+  }
   if (arch == rocjitsu::IsaFamily::Cdna4) {
     sgprs = std::max(sgprs, 34u); // s32 stack pointer, s33 frame pointer
   }
@@ -1437,11 +1453,16 @@ bool CommandProcessor::has_eligible_cu(const DispatchEntry &entry) const {
       cus_, [&](const auto *cu) { return ShaderProcessorInput::eligible(entry, cu); });
 }
 
-bool CommandProcessor::fits_when_idle(const DispatchEntry &entry) const {
-  if (entry.wgp_mode) {
-    // WGP mode uses the pair's combined LDS, not a single CU's allocation.
-    return has_eligible_cu(entry);
+std::optional<uint64_t> CommandProcessor::max_wgp_lds_bytes(const DispatchEntry &entry) const {
+  std::optional<uint64_t> capacity;
+  for (const auto *spi : spis_) {
+    capacity = std::max(capacity, spi->max_wgp_lds_bytes(&entry));
   }
+  return capacity;
+}
+
+bool CommandProcessor::fits_when_idle(const DispatchEntry &entry) const {
+  assert(!entry.wgp_mode && "WGP admission checks the pair's combined LDS");
   const auto fits = [&](const std::vector<ComputeUnitCore *> &cus) {
     uint64_t workgroups = 0;
     std::map<uint32_t, uint32_t> shared_ids_used;
@@ -3927,7 +3948,8 @@ util::Result CommandProcessor::dispatch_pm4(const ComputeQueueRecord &queue, Pm4
   dp.enable_wg_id_z = RJ_AMDHSA_BITS_GET(rsrc2, COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_ID_Z);
   dp.enable_wg_info = RJ_AMDHSA_BITS_GET(rsrc2, COMPUTE_PGM_RSRC2_ENABLE_SGPR_WORKGROUP_INFO);
   dp.enable_vgpr_workitem_id = RJ_AMDHSA_BITS_GET(rsrc2, COMPUTE_PGM_RSRC2_ENABLE_VGPR_WORKITEM_ID);
-  dp.wgp_mode = RJ_AMDHSA_BITS_GET(rsrc1, COMPUTE_PGM_RSRC1_WGP_MODE);
+  dp.wgp_mode = isa_properties(arch).supports_wgp_mode &&
+                RJ_AMDHSA_BITS_GET(rsrc1, COMPUTE_PGM_RSRC1_WGP_MODE) != 0;
   dp.group_segment_fixed_size =
       RJ_AMDHSA_BITS_GET(rsrc2, COMPUTE_PGM_RSRC2_GRANULATED_LDS_SIZE) * 512;
   if (arch_is_rdna(arch) && dp.group_segment_fixed_size > arch_lds_bytes(arch)) {
@@ -3975,8 +3997,15 @@ util::Result CommandProcessor::dispatch_pm4(const ComputeQueueRecord &queue, Pm4
     return emit_error.emit() << "No CU can run the PM4 workgroup with its SGPR aliases";
   }
   dp.sgprs_per_wf = *sgprs;
-  if (dp.total_wgs != 0 && !registers_.fits_all(dp) && !has_eligible_cu(dp)) {
-    return emit_error.emit() << "PM4 launch exceeds available registers";
+  if (dp.total_wgs != 0) {
+    if (dp.wgp_mode) {
+      const auto capacity = max_wgp_lds_bytes(dp);
+      if (!capacity || *capacity < lds_allocation_bytes(arch, dp.group_segment_fixed_size)) {
+        return emit_error.emit() << "PM4 launch exceeds available WGP resources";
+      }
+    } else if (!registers_.fits_all(dp) && !has_eligible_cu(dp)) {
+      return emit_error.emit() << "PM4 launch exceeds available registers";
+    }
   }
   if (dp.pm4_scratch_pool && dp.total_wgs) {
     if (!dp.pm4_scratch_pool->available(dp.wfs_per_workgroup)) {
@@ -4947,7 +4976,9 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
   dp.completed_wgs = 0;
   dp.wfs_per_workgroup = wfs_per_wg;
   dp.shared_vgpr_count = shared_vgprs;
-  dp.vgprs_per_wf = std::min(vgprs, limits.max_vgprs);
+  dp.wgp_mode = isa_properties(arch).supports_wgp_mode &&
+                RJ_AMDHSA_BITS_GET(kd.compute_pgm_rsrc1, COMPUTE_PGM_RSRC1_WGP_MODE) != 0;
+  dp.vgprs_per_wf = dp.wgp_mode ? vgprs : std::min(vgprs, limits.max_vgprs);
   if (arch == rocjitsu::IsaFamily::Cdna2 || arch == rocjitsu::IsaFamily::Cdna3 ||
       arch == rocjitsu::IsaFamily::Cdna4) {
     dp.accum_vgpr_base = gfx90a_accum_vgpr_base(kd.compute_pgm_rsrc3);
@@ -4973,8 +5004,6 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
   dp.scratch_wave_bytes = scratch_wave_bytes;
   dp.group_segment_fixed_size = std::max(kd.group_segment_fixed_size, pkt.group_segment_size);
   dp.scratch_use_once = scratch_use_once;
-  dp.wgp_mode = isa_properties(arch).supports_wgp_mode &&
-                RJ_AMDHSA_BITS_GET(kd.compute_pgm_rsrc1, COMPUTE_PGM_RSRC1_WGP_MODE) != 0;
   const auto sgprs = kernel_wave_sgprs(arch, kd.compute_pgm_rsrc1, dp, fanout);
   if (!sgprs) {
     return {.status = AqlAdmissionStatus::Malformed};
@@ -5003,12 +5032,28 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
                            ? (dp.grid_wgs_z + dp.cluster_size_z - 1) / dp.cluster_size_z
                            : cluster_shape.count_z;
 
+  std::array<uint32_t, MAX_NUM_XCC> participants;
+  uint32_t participant_count = 0;
   const uint64_t aligned_lds = lds_allocation_bytes(arch, dp.group_segment_fixed_size);
   uint64_t lds_capacity = 0;
   if (dp.wgp_mode) {
-    for (const auto *spi : spis_) {
-      lds_capacity = std::max<uint64_t>(lds_capacity, spi->max_wgp_lds_bytes());
+    // The owner may have no usable pair. Use the same eligible pairs for
+    // admission and fan-out, even when no CU mask was requested.
+    const auto count = fanout ? xcd_peers_.size() : 1;
+    std::optional<uint64_t> largest_pair;
+    for (uint32_t rank = 0; rank < count; ++rank) {
+      const auto *peer = fanout ? xcd_peers_[rank] : this;
+      const auto capacity = peer->max_wgp_lds_bytes(dp);
+      largest_pair = std::max(largest_pair, capacity);
+      if (fanout && capacity && *capacity >= aligned_lds) {
+        participants[participant_count++] = rank;
+      }
     }
+    if (!largest_pair) {
+      return {.status = AqlAdmissionStatus::Unsupported,
+              .diagnostic = AqlPacketDiagnostic::WgpTopologyUnavailable};
+    }
+    lds_capacity = *largest_pair;
   } else {
     // The queue owner can have less LDS than another XCD in the grid.
     const auto count = fanout ? xcd_peers_.size() : 1;
@@ -5019,10 +5064,6 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
             std::max(lds_capacity, static_cast<uint64_t>(cu->config().lds_size_kb) * 1024u);
       }
     }
-  }
-  if (dp.wgp_mode && lds_capacity == 0) {
-    return {.status = AqlAdmissionStatus::Unsupported,
-            .diagnostic = AqlPacketDiagnostic::WgpTopologyUnavailable};
   }
   if (aligned_lds > lds_capacity || (arch_is_rdna(arch) && aligned_lds > arch_lds_bytes(arch))) {
     return {.status = AqlAdmissionStatus::Malformed,
@@ -5035,9 +5076,7 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
   // Assign shards only after the register, scratch, LDS and cluster
   // requirements are known. Live occupancy may delay a shard but must
   // never determine which XCDs receive one.
-  std::array<uint32_t, MAX_NUM_XCC> participants;
-  uint32_t participant_count = 0;
-  if (fanout) {
+  if (!dp.wgp_mode && fanout) {
     for (uint32_t rank = 0; rank < xcd_peers_.size(); ++rank) {
       if (xcd_peers_[rank]->fits_when_idle(dp)) {
         participants[participant_count++] = rank;
@@ -5046,7 +5085,8 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
     if (!participant_count) {
       return {.status = AqlAdmissionStatus::Malformed};
     }
-  } else if (limits.max_vgprs == 0 || (!limits.fits_all(dp) && !has_eligible_cu(dp))) {
+  } else if (!dp.wgp_mode &&
+             (limits.max_vgprs == 0 || (!limits.fits_all(dp) && !has_eligible_cu(dp)))) {
     return {.status = AqlAdmissionStatus::Malformed};
   }
 

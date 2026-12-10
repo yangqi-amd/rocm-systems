@@ -79,13 +79,27 @@ public:
     }
   }
 
-  /// @brief Whether a CU selection includes both or neither member of each LDS pair.
-  bool preserves_wgp_pairs(std::span<ComputeUnitCore *const> selection) const {
+  struct WgpSelection {
+    bool has_pairs = false;
+    bool selects_pair = false;
+    bool splits_pair = false;
+  };
+
+  /// @brief Check physical pairs, which can differ from adjacent mask bits.
+  WgpSelection wgp_selection(std::span<ComputeUnitCore *const> selection) const {
     const auto selected = [selection](const ComputeUnitCore *cu) {
       return std::ranges::find(selection, cu) != selection.end();
     };
-    return std::ranges::all_of(
-        wgps_, [&](const auto &wgp) { return selected(wgp->cu0) == selected(wgp->cu1); });
+    WgpSelection result{.has_pairs = !wgps_.empty()};
+    for (const auto &wgp : wgps_) {
+      const bool first = selected(wgp->cu0);
+      if (first != selected(wgp->cu1)) {
+        result.splits_pair = true;
+        break;
+      }
+      result.selects_pair |= first;
+    }
+    return result;
   }
 
   void set_apertures(uint64_t shared_base, uint64_t shared_limit, uint64_t private_base,
@@ -477,13 +491,26 @@ public:
     });
   }
 
-  uint32_t max_wgp_lds_bytes() const {
-    uint64_t max_bytes = 0;
+  /// @brief Largest paired LDS available to a workgroup when idle.
+  /// Both CUs must be enabled. As in allocate_workgroup(), all waves run
+  /// on one half of the same pair that supplies the LDS.
+  /// An eligible pair may have zero LDS. No value means no pair can host the waves.
+  std::optional<uint64_t> max_wgp_lds_bytes(const DispatchEntry *entry = nullptr) const {
+    const auto holds_waves = [&](const ComputeUnitCore *cu) {
+      return cu->fits_registers(entry->sgprs_per_wf, entry->vgprs_per_wf) &&
+             cu->idle_workgroup_capacity(entry->wfs_per_workgroup, 0,
+                                         entry->scratch_wave_limit_per_se,
+                                         entry->vgprs_per_wf) != 0;
+    };
+    std::optional<uint64_t> max_bytes;
     for (const auto &wgp : wgps_) {
-      max_bytes = std::max(max_bytes, static_cast<uint64_t>(wgp->lds.size_bytes()));
+      if (entry && (!entry->allows_cu(wgp->cu0) || !entry->allows_cu(wgp->cu1) ||
+                    (!holds_waves(wgp->cu0) && !holds_waves(wgp->cu1)))) {
+        continue;
+      }
+      max_bytes = std::max(max_bytes.value_or(0), uint64_t{wgp->lds.size_bytes()});
     }
-    return static_cast<uint32_t>(
-        std::min<uint64_t>(max_bytes, std::numeric_limits<uint32_t>::max()));
+    return max_bytes;
   }
 
   const std::vector<ComputeUnitCore *> &compute_units() const { return cus_; }

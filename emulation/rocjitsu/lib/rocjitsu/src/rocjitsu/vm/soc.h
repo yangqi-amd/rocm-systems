@@ -98,6 +98,10 @@ public:
   /// Return this GPU's component tree, including components outside the XCD hierarchy.
   const simdojo::CompositeComponent &component_root() const { return *component_root_; }
 
+  /// A linked factory can supply state that the built-in topology cannot restore.
+  void mark_linked_topology() { uses_linked_topology_ = true; }
+  bool uses_linked_topology() const { return uses_linked_topology_; }
+
   uint32_t gpu_id() const { return gpu_id_; }
   /// @brief Bind or clear statistics while producers and plugin callbacks are stopped.
   /// @details Existing wave-local plugin state must no longer be in use.
@@ -371,6 +375,7 @@ private:
   make_pm4(uint32_t queue_ordinal, amdgpu::Pm4PacketCallbacks callbacks) override;
 
   const simdojo::CompositeComponent *component_root_ = this;
+  bool uses_linked_topology_ = false;
   static inline std::atomic<uint32_t> next_gpu_id_{0};
   uint32_t gpu_id_ = next_gpu_id_++;
   rocjitsu::IsaFamily arch_ = rocjitsu::IsaFamily::Invalid;

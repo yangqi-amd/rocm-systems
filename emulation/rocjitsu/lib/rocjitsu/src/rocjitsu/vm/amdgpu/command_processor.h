@@ -214,7 +214,8 @@ public:
     scratch_wave_divisor_ = se_per_xcc == 0 ? 1 : se_per_xcc;
   }
 
-  /// @brief Configure scratch-backed wave slots independently of CU execution slots.
+  /// @brief Set the common scratch ID stride. A CU can use at most its wave slots.
+  /// Without an explicit stride, the largest CU determines the stride for all CUs.
   void set_scratch_slots_per_cu(uint32_t slots);
 
   /// @brief Tell this CP where its XCD sits among the SoC's XCDs.
@@ -369,13 +370,9 @@ public:
     const uint32_t sgprs = cu->sgpr_allocation_block_size();
     const uint32_t vgprs = cu->vgpr_allocation_block_size();
     registers_.include({sgprs, sgprs, vgprs, vgprs});
-    if (configured_scratch_slots_per_cu_ != 0) {
-      cu->set_scratch_slots_per_cu(configured_scratch_slots_per_cu_);
-    }
     scratch_shader_engine_count_ =
         std::max(scratch_shader_engine_count_, cu->shader_engine_id() + 1);
-    scratch_waves_per_se_ =
-        std::max(scratch_waves_per_se_, cu->scratch_scoreboard_base() + cu->scratch_slots_per_cu());
+    layout_scratch_ids();
     cu->set_dispatch_driver(dispatch_threads_ > 1, doorbell_event_);
     if (auto rank = xcc_id()) {
       cu->set_xcc_id(*rank);
@@ -720,6 +717,9 @@ private:
   private:
     CommandProcessor *owner_ = nullptr;
   };
+
+  /// Lay out disjoint scratch ID ranges using the configured stride or the largest CU.
+  void layout_scratch_ids();
 
   uint64_t register_queue(ComputeQueueConfig queue, bool fanout_replica);
   [[nodiscard]] QueuePrepareCloseStatus close_queue_registration(uint64_t registration_id,
@@ -1089,6 +1089,7 @@ private:
   std::optional<uint32_t> kernel_wave_sgprs(IsaFamily arch, uint32_t rsrc1,
                                             const DispatchEntry &entry, bool fanout) const;
   bool has_eligible_cu(const DispatchEntry &entry) const;
+  std::optional<uint64_t> max_wgp_lds_bytes(const DispatchEntry &entry) const;
   bool fits_when_idle(const DispatchEntry &entry) const;
 
   // Clocked placement rotates across shader engines. Cluster members stay
