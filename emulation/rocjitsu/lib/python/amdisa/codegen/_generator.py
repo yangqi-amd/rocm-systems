@@ -7915,10 +7915,8 @@ class CodeGenerator:
             return '\n'.join(L)
 
         if cls == 'scalar_shader_cycles':
-            L.append('  auto *engine = wf.cu().engine();')
-            L.append('  uint64_t cycles = engine ? engine->global_time() : 0;')
             L.append(
-                f'  amdgpu::RegisterAccess(wf).write_scalar64({dst_ops[0]}, cycles);'
+                f'  amdgpu::RegisterAccess(wf).write_scalar64({dst_ops[0]}, wf.shader_cycles_or_global_time());'
             )
             return '\n'.join(L)
 

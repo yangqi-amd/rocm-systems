@@ -923,6 +923,16 @@ util::Result ComputeUnitCore::bind_issue_driver(std::function<void()> wake,
   return util::Result::success();
 }
 
+util::Result ComputeUnitCore::bind_issue_driver(const simdojo::ClockDomain &clock,
+                                                std::function<void()> wake,
+                                                util::DiagnosticEmitter emit_error) {
+  const auto result = bind_issue_driver(std::move(wake), emit_error);
+  if (result.succeeded()) {
+    issue_clock_ = &clock;
+  }
+  return result;
+}
+
 void ComputeUnitCore::commit_workgroup(const PlacedWorkgroup &group, Launch launch) {
   if (launch == Launch::Held) {
     std::lock_guard<std::recursive_mutex> wave_state_lock(wave_state_mutex_);
