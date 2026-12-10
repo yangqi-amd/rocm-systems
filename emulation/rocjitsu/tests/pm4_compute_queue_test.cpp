@@ -4,12 +4,14 @@
 #include "aql_queue.h"
 #include "async_vm_test_support.h"
 #include "config_test_util.h"
+#include "halt_snapshot_plugin.h"
 #include "rocjitsu/config/config_loader.h"
 #include "rocjitsu/vm/amdgpu/command_processor.h"
 #include "rocjitsu/vm/amdgpu/compute_queue_binding_factory.h"
 #include "rocjitsu/vm/amdgpu/cu/wavefront.h"
 #include "rocjitsu/vm/amdgpu/gpu_vm.h"
 #include "rocjitsu/vm/amdgpu/hsa_clock.h"
+#include "rocjitsu/vm/amdgpu/pm4/pm4.h"
 #include "rocjitsu/vm/plugins/execution_plugin.h"
 #include "rocjitsu/vm/plugins/execution_plugin_group.h"
 #include "rocjitsu/vm/soc.h"
@@ -207,6 +209,27 @@ protected:
   GpuMemory *gpu_memory = nullptr;
   uint32_t next_queue_id = 1;
 };
+
+TEST_F(Pm4ComputeQueueTest, PacketTimestampsUseTheProcessorClockInDeviceTicks) {
+  cp->set_profiling_clock([tick = uint64_t{900}]() mutable { return tick += 100; });
+  constexpr uint32_t kRelease = 0x300;
+  constexpr uint32_t kCopy = 0x308;
+  const std::array words{// RELEASE_MEM, DATA_SEL = GPU_CLOCK.
+                         0xc0064900u, 0x528u, 3u << 29, kRelease, 0u, 0u, 0u, 0u,
+                         // COPY_DATA, SRC_SEL = GPU_CLOCK, COUNT_SEL = 64 bits.
+                         0xc0044000u, 9u | (5u << 8) | (1u << 16), 0u, 0u, kCopy, 0u};
+  const auto registration = attach({});
+  for (size_t i = 0; i < words.size(); ++i) {
+    memory->store<uint32_t>(kRing + 4 * i, words[i]);
+  }
+  ASSERT_EQ(cp->notify_pm4_queue_doorbell(registration, words.size()),
+            QueueSubmissionStatus::Accepted);
+  for (int i = 0; i < 10 && memory->load<uint64_t>(kCopy) == 0; ++i) {
+    service();
+  }
+  EXPECT_EQ(memory->load<uint64_t>(kRelease), 1000u);
+  EXPECT_EQ(memory->load<uint64_t>(kCopy), 1100u);
+}
 
 TEST_F(Pm4ComputeQueueTest, RejectsSubmissionsForUnknownQueueOrProcess) {
   ASSERT_TRUE(
@@ -418,6 +441,93 @@ TEST_F(Pm4ComputeQueueTest, FailedDependencyCancelsQueuedSubmissionsOnce) {
   // Cancellation publishes only this queue's writes, retaining foreign dirty data.
   EXPECT_EQ(l2->flush_address_space(2), VmAccessOutcome::Complete);
   EXPECT_EQ(foreign_memory->load<uint32_t>(kDirtyLine), 0xababababu);
+}
+
+void check_pm4_vcc_placement(std::array<uint32_t, 2> capacities, uint32_t requested,
+                             std::optional<uint32_t> cu_mask, bool expect_success,
+                             uint32_t groups = 2) {
+  const auto json = test::gfx942_two_cu_config({.sgprs = capacities});
+  config::LoadedConfig loaded;
+  ASSERT_TRUE(test::load_valid_config_from_string(json, loaded));
+  SoC *soc = loaded.soc();
+  auto *cp = soc->xcd(0)->command_processor();
+  simdojo::SimulationEngine engine(loaded.engine_config);
+  engine.topology().set_root(loaded.take_root());
+  util::StringDiagnostic diagnostic;
+  ASSERT_TRUE(loaded.wire_links(engine.topology(), diagnostic.emitter()).succeeded())
+      << diagnostic.message();
+  ASSERT_TRUE(engine.create(diagnostic.emitter()).succeeded()) << diagnostic.message();
+  test::HaltSnapshotPlugin *halts = nullptr;
+  soc->set_plugin_group(test::make_halt_snapshot_group(&halts));
+
+  // A 64-register allocation aliases s[62:63] with VCC. Both kernels keep them distinct.
+  constexpr uint32_t kCode = 0x8000, kIb = 0x4000;
+  constexpr uint32_t program[] = {
+      0xbeea0180, // s_mov_b64 vcc, 0
+      0xbebe0181, // s_mov_b64 s[62:63], 1
+      0xbe82016a, // s_mov_b64 s[2:3], vcc
+      0xbf810000, // s_endpgm
+  };
+  const uint32_t commands[] = {
+      0xc0037600,
+      kPm4ComputeNumThreadX,
+      64,
+      1,
+      1,
+      0xc0027600,
+      kPm4ComputePgmLo,
+      kCode >> 8,
+      0,
+      0xc0017600,
+      kPm4ComputePgmRsrc1,
+      (requested / 8 - 1) << 6,
+      0xc0031500,
+      groups,
+      1,
+      1,
+      1, // DISPATCH_DIRECT
+  };
+  soc->memory()->load_image(reinterpret_cast<const uint8_t *>(program), sizeof(program), kCode);
+  soc->memory()->load_image(reinterpret_cast<const uint8_t *>(commands), sizeof(commands), kIb);
+  ComputeQueueConfig queue{};
+  queue.queue_id = 1;
+  if (cu_mask) {
+    queue.enabled_cus.emplace();
+    for (uint32_t i = 0; i < capacities.size(); ++i) {
+      if (*cu_mask & (1u << i)) {
+        queue.enabled_cus->push_back(soc->xcd(0)->shader_engine(0)->compute_unit(i));
+      }
+    }
+  }
+  ASSERT_TRUE(cp->register_drm_queue(std::move(queue)));
+  std::optional<bool> success;
+  Pm4Submission submission;
+  submission.complete = [&](bool result) { success = result; };
+  submission.buffers.push_back({kIb, std::size(commands)});
+  ASSERT_TRUE(cp->submit_pm4(1, 0, std::move(submission)));
+  EXPECT_EQ(engine.run().reason, simdojo::ExitReason::COMPLETED);
+  EXPECT_EQ(success, expect_success);
+  ASSERT_EQ(halts->snapshots().size(), expect_success ? groups : 0u);
+  for (const auto &wave : halts->snapshots()) {
+    EXPECT_EQ(wave.num_sgprs, 104u);
+    EXPECT_EQ(wave.sgpr(2), 0u);
+  }
+}
+
+TEST(Pm4ComputeQueuePlacementTest, AnUnusedNarrowCuDoesNotMoveVcc) {
+  check_pm4_vcc_placement({64, 112}, 104, std::nullopt, /*expect_success=*/true);
+}
+
+TEST(Pm4ComputeQueuePlacementTest, RejectsAllocationThatWouldMoveVcc) {
+  check_pm4_vcc_placement({64, 48}, 104, std::nullopt, /*expect_success=*/false);
+}
+
+TEST(Pm4ComputeQueuePlacementTest, MaskedOffWideCuDoesNotPreventVccSafeCap) {
+  check_pm4_vcc_placement({104, 112}, 112, /*cu_mask=*/1, /*expect_success=*/true);
+}
+
+TEST(Pm4ComputeQueuePlacementTest, EmptyGridCompletesWithNoEnabledCus) {
+  check_pm4_vcc_placement({104, 112}, 112, /*cu_mask=*/0, /*expect_success=*/true, /*groups=*/0);
 }
 
 class Pm4FlushPlugin final : public ExecutionPlugin {

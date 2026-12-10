@@ -4947,6 +4947,49 @@ std::string functional_quantum_checkpoint_config(uint32_t first, uint32_t second
     ]}}})";
 }
 
+TEST(CheckpointTest, MixedCuResourcesPreserveThePreviousCheckpoint) {
+  test::ScopedTempFile file;
+  ASSERT_TRUE(file.initialize("rocjitsu-cu-resources-"));
+  struct Case {
+    test::Gfx942CuLimits limits;
+    std::string_view rejection;
+  };
+  // Each mixed configuration attempts to replace the last uniform save.
+  test::Gfx942CuLimits previous;
+  const Case cases[] = {
+      {{}, {}},
+      {{.sgprs = {96, 104}}, "different register blocks"},
+      {{.sgprs = {104, 96}}, "different register blocks"},
+      {{.vgprs = {256, 128}}, "different register blocks"},
+      {{.lds_kib = {32, 64}}, "different LDS sizes"},
+      {{.slots = {4, 10}}, "different wave slot counts"},
+      {{.sgprs = {96, 96}, .vgprs = {128, 128}, .lds_kib = {32, 32}, .slots = {4, 4}}, {}},
+  };
+  for (const auto &[limits, rejection] : cases) {
+    SCOPED_TRACE(rejection);
+    config::LoadedConfig source;
+    ASSERT_TRUE(test::load_valid_config_from_string(test::gfx942_two_cu_config(limits), source));
+    util::StringDiagnostic diagnostic;
+    const auto saved = config::save_checkpoint(file.path(), *source.soc(), 0, source.engine_config,
+                                               source.cpu_dispatch_threads, diagnostic.emitter());
+    if (rejection.empty()) {
+      ASSERT_TRUE(saved.succeeded()) << diagnostic.message();
+      previous = limits;
+    } else {
+      EXPECT_TRUE(saved.failed());
+      EXPECT_THAT(diagnostic.message(), testing::HasSubstr(rejection));
+    }
+    config::LoadedConfig restored;
+    ASSERT_TRUE(test::restore_valid_checkpoint(file.path(), restored));
+    for (const auto *cu : restored.soc()->xcd(0)->shader_engine(0)->compute_units()) {
+      EXPECT_EQ(cu->config().sgprs_per_wf, previous.sgprs[0]);
+      EXPECT_EQ(cu->config().vgprs_per_wf, previous.vgprs[0]);
+      EXPECT_EQ(cu->config().lds_size_kb, previous.lds_kib[0]);
+      EXPECT_EQ(cu->num_wf_slots(), previous.slots[0]);
+    }
+  }
+}
+
 TEST(ConfigLoaderTest, ComponentFailuresReturnDiagnosticsWithoutThrowing) {
   struct Case {
     std::string_view before, after, diagnostic;

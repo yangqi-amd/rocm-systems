@@ -15,6 +15,7 @@
 #include "rocjitsu/code/builders/instruction_builder.h"
 #include "rocjitsu/code/kernel_descriptor_abi.h"
 #include "rocjitsu/code/kernel_descriptor_scan.h"
+#include "rocjitsu/config/config_common.h"
 #include "rocjitsu/config/config_loader.h"
 #include "rocjitsu/isa/arch/amdgpu/cdna5/isa.h"
 #include "rocjitsu/isa/arch/amdgpu/generated/cdna3/builders.h"
@@ -68,6 +69,7 @@ RJ_DIAGNOSTIC_POP
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -162,9 +164,23 @@ struct Cdna5ScratchTopologyFixture {
   SoC *soc = nullptr;
   amdgpu::GpuMemory *memory = nullptr;
 
-  void initialize() {
+  void initialize(simdojo::ExecMode mode = simdojo::ExecMode::FUNCTIONAL) {
     util::StringDiagnostic admission_diagnostic;
-    ASSERT_TRUE(test::load_valid_config(CDNA5_CONFIG_PATH, loaded));
+    auto json = config::read_config_file(CDNA5_CONFIG_PATH, admission_diagnostic.emitter());
+    ASSERT_TRUE(json.succeeded()) << admission_diagnostic.message();
+    if (mode == simdojo::ExecMode::CLOCKED) {
+      auto &text = json.value();
+      constexpr std::string_view kFunctional = R"("functional")";
+      const auto pos = text.find(kFunctional);
+      ASSERT_NE(pos, std::string::npos);
+      text.replace(pos, kFunctional.size(), R"("clocked")");
+    }
+    ASSERT_TRUE(test::load_valid_config_from_string(json.value(), loaded));
+    initialize_loaded();
+  }
+
+  void initialize_loaded() {
+    util::StringDiagnostic admission_diagnostic;
     soc = loaded.soc();
     memory = loaded.memory();
     loaded.engine_config.num_threads = 1;
@@ -1187,6 +1203,101 @@ TEST(XcdDistributionTest, GridSmallerThanXcdCountSpreadsOnePerXcd) {
   EXPECT_EQ(std::accumulate(counts.begin(), counts.end(), uint64_t{0}), kWgs);
   for (uint32_t xi = 0; xi < kTotalXcds; ++xi) {
     EXPECT_EQ(counts[xi], xi < kWgs ? 1u : 0u) << "xcd" << xi;
+  }
+}
+
+TEST(XcdDistributionTest, EachShardNeedsOneCuThatFitsTheWholeWorkgroup) {
+  struct Layout {
+    uint32_t slots;
+    uint32_t sgprs;
+    uint32_t group_bytes;
+  };
+  // XCD 0's second CU always has four slots. Vary its first CU so either
+  // both lack slots, only the narrow CU has eight slots, or neither CU
+  // has enough LDS. XCD 1 can run the group in all three cases.
+  constexpr Layout kLayouts[] = {{4, 112, 0}, {8, 104, 0}, {8, 112, 192 * 1024}};
+  for (const std::string mode : {"functional", "clocked"}) {
+    SCOPED_TRACE(mode);
+    for (const auto &[slots, sgprs, group_bytes] : kLayouts) {
+      SCOPED_TRACE(testing::Message()
+                   << slots << " slots, " << sgprs << " SGPRs, " << group_bytes << " bytes of LDS");
+      // A gfx1250 wave needs 106 SGPRs.
+      const std::string first_cu = R"({"key":"num_wf_slots","value":")" + std::to_string(slots) +
+                                   R"("},{"key":"sgprs_per_wf","value":")" + std::to_string(sgprs) +
+                                   R"("})";
+      const std::string json = R"({
+        "config_version":1,"max_ticks":100000,"num_threads":1,"exec_mode":")" +
+                               mode + R"(",
+        "vm":{"arch":"cdna5"},"topology":{"root":{"name":"soc","type":"soc","children":[
+          {"name":"vram","type":"gpu_memory"},
+          {"name":"xcd0","type":"xcd","children":[
+            {"name":"l2","type":"l2_cache"},{"name":"cp","type":"command_processor"},
+            {"name":"se0","type":"shader_engine","children":[
+              {"name":"cu0","type":"compute_unit","config":[)" +
+                               first_cu + R"(]},
+              {"name":"cu1","type":"compute_unit","config":[
+                {"key":"num_wf_slots","value":"4"},{"key":"sgprs_per_wf","value":"112"}]}]}]},
+          {"name":"xcd1","type":"xcd","children":[
+            {"name":"l2","type":"l2_cache"},{"name":"cp","type":"command_processor"},
+            {"name":"se0","type":"shader_engine","children":[
+              {"name":"cu[0:2]","type":"compute_unit","config":[
+                {"key":"num_wf_slots","value":"8"},{"key":"sgprs_per_wf","value":"112"},
+                {"key":"lds_size_kb","value":"320"}]}]}]}
+        ]},"links":[
+          {"pattern":"xcd[i].cp.req_[j] -> xcd[i].se0.cu[j].cpl","latency":1,"weight":2,
+           "for_ranges":[{"var_name":"i","start":0,"end":2},{"var_name":"j","start":0,"end":2}]},
+          {"pattern":"xcd[i].se0.cu[j].req -> xcd[i].l2.cpl_[j]","latency":1,"weight":10,
+           "for_ranges":[{"var_name":"i","start":0,"end":2},{"var_name":"j","start":0,"end":2}]}
+        ]}})";
+      Cdna5ScratchTopologyFixture fx;
+      ASSERT_TRUE(test::load_valid_config_from_string(json, fx.loaded));
+      ASSERT_NO_FATAL_FAILURE(fx.initialize_loaded());
+      fx.memory->write32(kCdna5PlainKdAddr +
+                             offsetof(amdhsa::kernel_descriptor_t, group_segment_fixed_size),
+                         group_bytes);
+      auto *owner = fx.soc->xcd(0)->command_processor();
+      auto queue = test::make_fanout_queue(fx.memory, owner);
+      constexpr uint16_t kThreads = 8 * kCdna5WavefrontSize;
+      queue->dispatch(kCdna5PlainKdAddr, 2 * kThreads, kThreads);
+      fx.engine->run();
+
+      EXPECT_EQ(fx.soc->dispatched_workgroups_per_xcd(), (std::vector<uint64_t>{0, 2}));
+      EXPECT_FALSE(owner->queue_faulted_for_test(/*queue_id=*/1, /*process_id=*/0));
+      EXPECT_EQ(fx.memory->read64(test::AqlQueue::DEFAULT_READ_PTR_ADDR), 1u);
+    }
+  }
+}
+
+TEST(XcdDistributionTest, ClustersSkipXcdsWhereNoShaderEngineFitsThem) {
+  for (bool include_xcd0 : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "include_xcd0=" << include_xcd0);
+    Cdna5ScratchTopologyFixture fx;
+    ASSERT_NO_FATAL_FAILURE(fx.initialize(simdojo::ExecMode::CLOCKED));
+    auto *owner = fx.soc->xcd(0)->command_processor();
+    auto queue = test::make_fanout_queue(fx.memory, owner);
+    amdgpu::QueueCuSelection selected(std::in_place);
+    if (include_xcd0) {
+      // One CU on each of XCD 0's shader engines: five workgroups per engine.
+      selected->push_back(fx.soc->xcd(0)->shader_engine(0)->compute_unit(0));
+      selected->push_back(fx.soc->xcd(0)->shader_engine(1)->compute_unit(0));
+    }
+    // Two CUs on one of XCD 1's shader engines: ten workgroups.
+    selected->push_back(fx.soc->xcd(1)->shader_engine(0)->compute_unit(0));
+    selected->push_back(fx.soc->xcd(1)->shader_engine(0)->compute_unit(8));
+    owner->set_queue_cu_selection(/*queue_id=*/1, /*process_id=*/0, selected);
+
+    constexpr uint8_t kClusterSize = 8;
+    queue->dispatch_clustered(kCdna5PlainKdAddr, 1, kClusterSize, kCdna5WavefrontSize, 0,
+                              64 * 1024);
+    fx.engine->run();
+
+    const auto counts = fx.soc->dispatched_workgroups_per_xcd();
+    for (uint32_t xi = 0; xi < fx.soc->num_xcds(); ++xi) {
+      EXPECT_EQ(counts[xi], xi == 1 ? kClusterSize : 0u) << "xcd" << xi;
+      EXPECT_FALSE(fx.soc->xcd(xi)->command_processor()->queue_faulted_for_test(
+          /*queue_id=*/1, /*process_id=*/0))
+          << "xcd" << xi;
+    }
   }
 }
 
@@ -2536,18 +2647,12 @@ public:
   /// once the command processor has attached it, with one dispatch thread.
   void drive_by_clock() {
     set_pool_driven(true);
-    set_on_pool_ready([this] {
-      if (driving_ || !has_runnable_wfs()) {
-        return;
-      }
-      driving_ = true;
-      const simdojo::Tick now = current_tick();
-      {
-        const std::lock_guard lock(log_.mutex);
-        log_.driver_wakes.push_back(now);
-      }
-      schedule_event(&cycle_event_, now + 1);
-    });
+    set_on_pool_ready([this] { wake_clock(); });
+  }
+
+  /// Bind the clock before the CU is attached to the command processor.
+  util::Result bind_clock() {
+    return bind_issue_driver([this] { wake_clock(); });
   }
 
   void workgroup_placed(const PlacedWorkgroup &workgroup) override {
@@ -2590,7 +2695,7 @@ public:
         return false;
       }
       EXPECT_EQ(held.wave->dispatch_generation(), held.generation);
-      EXPECT_FALSE(launch_wave(*held.wave)) << "a withdrawn wave launched";
+      EXPECT_FALSE(launch_wave(*held.wave, held.generation)) << "a withdrawn wave launched";
       ++refused;
       return true;
     };
@@ -2627,10 +2732,23 @@ private:
       }
       EXPECT_EQ(held.wave->dispatch_generation(), held.generation);
       EXPECT_EQ(held.wave->state(), amdgpu::WfState::PRE_LAUNCH);
-      EXPECT_TRUE(launch_wave(*held.wave));
+      EXPECT_TRUE(launch_wave(*held.wave, held.generation));
       const std::lock_guard lock(log_.mutex);
       log_.launches.push_back({held.dispatch_id, held.workgroup_id, now, this});
     }
+  }
+
+  void wake_clock() {
+    if (driving_ || !has_runnable_wfs()) {
+      return;
+    }
+    driving_ = true;
+    const simdojo::Tick now = current_tick();
+    {
+      const std::lock_guard lock(log_.mutex);
+      log_.driver_wakes.push_back(now);
+    }
+    schedule_event(&cycle_event_, now + 1);
   }
 
   void run_cycle(simdojo::Tick now) {
@@ -2669,6 +2787,7 @@ struct RecordingSocFixture {
     uint32_t lds_size_kb = 64;
     Threading threading = Threading::Single;
     uint32_t dispatch_threads = 1;
+    bool external_clock = false;
   };
 
   static constexpr uint64_t kKernel = kCdna5PlainKdAddr;
@@ -2711,6 +2830,9 @@ struct RecordingSocFixture {
       for (uint32_t c = 0; c < options.cus_per_xcd; ++c) {
         auto cu = std::make_unique<RecordingComputeUnit>("cu" + std::to_string(c), config, memory,
                                                          xcd->l2_cache(), options.hold, log);
+        if (options.external_clock) {
+          ASSERT_TRUE(cu->bind_clock().succeeded());
+        }
         cu->set_shader_engine_location(0, c, 0, 0);
         se->add_compute_unit(cu.get());
         xcd->command_processor()->add_compute_unit(cu.get());
@@ -3066,10 +3188,10 @@ TEST(HeldWaveLaunchTest, AbortedDispatchWithdrawsUnfinishedWorkgroups) {
 // queue fault cancels both dispatches before that workgroup's completion is
 // sent. Both workgroups are withdrawn, none completes, and the completion
 // signal is untouched.
-TEST(HeldWaveLaunchTest, QueueFaultWithdrawsWorkgroupEndedInTheSameStep) {
+void check_same_step_queue_fault(bool external_clock) {
   using namespace rocjitsu::amdhsa;
   RecordingSocFixture fx;
-  ASSERT_NO_FATAL_FAILURE(fx.initialize({.cus_per_xcd = 1}));
+  ASSERT_NO_FATAL_FAILURE(fx.initialize({.cus_per_xcd = 1, .external_clock = external_clock}));
   constexpr uint64_t kFailingKernel = 0x60000;
   kernel_descriptor_t kd{};
   kd.kernel_code_entry_byte_offset = sizeof(kernel_descriptor_t);
@@ -3099,6 +3221,14 @@ TEST(HeldWaveLaunchTest, QueueFaultWithdrawsWorkgroupEndedInTheSameStep) {
   }
   EXPECT_EQ(withdrawn, placed_keys);
   EXPECT_EQ(fx.signal_value(), 2);
+}
+
+TEST(HeldWaveLaunchTest, QueueFaultWithdrawsWorkgroupEndedInTheSameStep) {
+  check_same_step_queue_fault(false);
+}
+
+TEST(HeldWaveLaunchTest, ExternalClockWithdrawsWorkgroupEndedInTheSameCycle) {
+  check_same_step_queue_fault(true);
 }
 
 // A workgroup ends on the thread stepping its CU, which pauses after releasing
