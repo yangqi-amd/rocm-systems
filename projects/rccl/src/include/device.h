@@ -404,6 +404,10 @@ struct ncclKernelComm;
 #pragma pack(push) /* push current alignment to stack */
 #pragma pack(8) /* set alignment to 8 bytes boundary */
 
+// The largest P2P channel pool a ncclDevWorkP2p can describe: nP2pChannels and channelBase are uint8_t, and
+// nP2pChannels stores this pool as zero.
+#define NCCL_MAX_P2P_POOL_CHANNELS 256
+
 struct alignas(16) ncclDevWorkP2p {
   void *sendAddr, *recvAddr;
   size_t sendBytes, recvBytes;
@@ -443,6 +447,12 @@ inline __host__ __device__ void ncclP2pPartBounds(int nParts, int part, size_t b
 #endif
 }
 
+// How many of nParts get data from ncclP2pPartBounds. Its 4 KiB alignment can leave the last parts empty.
+inline __host__ __device__ int ncclP2pNonEmptyParts(int nParts, size_t bytes) {
+  if (bytes == 0) return nParts;
+  return (int)divUp(bytes, alignUp(divUp(bytes, nParts), 4 << 10));
+}
+
 // implemented in channel.h
 inline __host__ uint8_t ncclP2pChannelBaseForRound(struct ncclComm* comm, int p2pRound, int p2pBatchEnable);
 
@@ -478,6 +488,10 @@ inline __host__ __device__ int ncclP2pChannelToPart(int nP2pChannels, int base, 
   } else {
     return (channel - base * nParts) & (nP2pChannels - 1);
   }
+}
+// The channel pool of a P2P work. A zero nP2pChannels is the NCCL_MAX_P2P_POOL_CHANNELS pool.
+inline __host__ __device__ int ncclP2pWorkPoolChannels(const struct ncclDevWorkP2p* work) {
+  return work->nP2pChannels == 0 ? NCCL_MAX_P2P_POOL_CHANNELS : work->nP2pChannels;
 }
 // Whether `channel` runs part 0 of a P2P work: exactly one of the channels running the work does, so it is the
 // one that counts the work's completion. That channel need not be `base` (see ncclP2pChannelForPart).
