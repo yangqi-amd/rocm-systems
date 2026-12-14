@@ -292,6 +292,9 @@ void process_pm4_packets(ComputeQueueRecord &queue, GpuVm *gpu_vm,
         if (flush_caches().failed()) {
           return util::Result::failure();
         }
+        if (!kiq->invalidate_tlbs(*pasid)) {
+          return fail("failed to invalidate process address space");
+        }
         break;
       }
       case Pm4Opcode::SetResources:

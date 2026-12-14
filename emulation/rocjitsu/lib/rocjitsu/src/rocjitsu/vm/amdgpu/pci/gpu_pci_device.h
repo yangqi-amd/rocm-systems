@@ -46,6 +46,7 @@ namespace rocjitsu {
 
 class SoC;
 class MesBlockModel;
+class AtHubBlockModel;
 class HqdBlockModel;
 class SdmaBlockModel;
 class SmuBlockModel;
@@ -574,6 +575,7 @@ private:
   InterruptBlockModel *interrupts_ = nullptr;
   /// @brief Queue-owning adapters, borrowed from @ref models_.
   MesBlockModel *mes_ = nullptr;
+  AtHubBlockModel *at_hub_ = nullptr;
   HqdBlockModel *hqd_ = nullptr;
   SdmaBlockModel *sdma_ = nullptr;
   SmuBlockModel *smu_ = nullptr;

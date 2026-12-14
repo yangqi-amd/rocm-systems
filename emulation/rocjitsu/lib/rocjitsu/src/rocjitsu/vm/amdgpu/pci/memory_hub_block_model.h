@@ -22,12 +22,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace rocjitsu {
 
+class AtHubBlockModel;
 class SoC;
 
 struct HubInvalidationLayout;
@@ -51,20 +53,25 @@ public:
   /// @brief Only the invalidation handshake is accessible to the KIQ.
   [[nodiscard]] bool is_invalidation_request(uint64_t byte_offset) const;
   [[nodiscard]] bool is_invalidation_acknowledgement(uint64_t byte_offset) const;
+  void attach_at_hub(AtHubBlockModel *hub) { at_hub_ = hub; }
   void attach_soc(SoC *soc, uint32_t vram_megabytes) {
     soc_ = soc;
     vram_megabytes_ = vram_megabytes;
   }
-  void observe_register_write(uint64_t byte_offset, PciMemoryAccess &memory) override;
+  [[nodiscard]] std::function<void()> begin_register_write(uint64_t byte_offset, uint32_t,
+                                                           PciMemoryAccess &memory) override;
 
 private:
   MemoryHubBlockModel(std::string what, IpRegisterWindow registers,
                       const HubInvalidationLayout &layout);
 
-  [[nodiscard]] bool publish_gart(PciMemoryAccess &memory);
+  [[nodiscard]] amdgpu::GartConfig gart_config() const;
+  [[nodiscard]] bool publish_gart(PciMemoryAccess &memory, const amdgpu::GartConfig &config);
+  std::mutex ack_mutex_;
   const HubInvalidationLayout *layout_;
   SoC *soc_ = nullptr;
   uint32_t vram_megabytes_ = 0;
+  AtHubBlockModel *at_hub_ = nullptr;
 };
 
 } // namespace rocjitsu

@@ -4,6 +4,7 @@
 #include "rocjitsu/vm/amdgpu/pci/memory_hub_block_model.h"
 #include "rocjitsu/vm/amdgpu/pci/register_layouts.h"
 
+#include "rocjitsu/vm/amdgpu/pci/at_hub_block_model.h"
 #include "rocjitsu/vm/amdgpu/pci/physical_memory_access.h"
 #include "rocjitsu/vm/soc.h"
 
@@ -102,6 +103,9 @@ std::vector<RegisterClaim> MemoryHubBlockModel::claims() const {
                                 layout_->page_table_end_low, layout_->page_table_end_high}) {
     claimed.push_back({.segment_index = kHubSegment, .first_dword = config, .count = 1});
   }
+  if (layout_->contexts > 1) {
+    claimed.push_back({kHubSegment, layout_->page_table_base_low + 2, (layout_->contexts - 1) * 2});
+  }
   if (layout_->context_control != 0) {
     claimed.push_back({kHubSegment, layout_->context_control, 1});
   }
@@ -163,6 +167,11 @@ bool MemoryHubBlockModel::reset() {
                                 layout_->page_table_end_low, layout_->page_table_end_high}) {
     defined = registers_.define(kHubSegment, config, 0) && defined;
   }
+  if (layout_->contexts > 1) {
+    for (uint32_t index = 2; index < layout_->contexts * 2; ++index) {
+      defined = registers_.define(kHubSegment, layout_->page_table_base_low + index, 0) && defined;
+    }
+  }
   if (layout_->framebuffer_top) {
     // MMHUB reports the inclusive last 16 MiB block of local VRAM.
     defined = vram_megabytes_ != 0 &&
@@ -183,11 +192,8 @@ bool MemoryHubBlockModel::is_invalidation_acknowledgement(uint64_t byte_offset) 
   return first && byte_offset >= *first && byte_offset - *first < kInvalidationEngines * 4;
 }
 
-bool MemoryHubBlockModel::publish_gart(PciMemoryAccess &memory) {
-  if (!soc_) {
-    return false;
-  }
-  const amdgpu::GartConfig config{
+amdgpu::GartConfig MemoryHubBlockModel::gart_config() const {
+  return {
       .page_table_base = join(registers_.read(kHubSegment, layout_->page_table_base_low),
                               registers_.read(kHubSegment, layout_->page_table_base_high)),
       .aperture_start = join(registers_.read(kHubSegment, layout_->page_table_start_low),
@@ -198,6 +204,12 @@ bool MemoryHubBlockModel::publish_gart(PciMemoryAccess &memory) {
                        << 12) |
                       0xfff,
   };
+}
+
+bool MemoryHubBlockModel::publish_gart(PciMemoryAccess &memory, const amdgpu::GartConfig &config) {
+  if (!soc_) {
+    return false;
+  }
   auto physical = std::make_shared<PciPhysicalMemoryAccess>(memory);
   if (soc_->gpu_vm().publish_gart(config, std::move(physical))) {
     util::Logger::vm([&](auto &os) {
@@ -213,7 +225,18 @@ bool MemoryHubBlockModel::publish_gart(PciMemoryAccess &memory) {
   return false;
 }
 
-void MemoryHubBlockModel::observe_register_write(uint64_t byte_offset, PciMemoryAccess &memory) {
+std::function<void()> MemoryHubBlockModel::begin_register_write(uint64_t byte_offset, uint32_t,
+                                                                PciMemoryAccess &memory) {
+  if (at_hub_ && layout_->version.id == IpHardwareId::Gc) {
+    const auto base = registers_.resolve(kHubSegment, layout_->page_table_base_low);
+    if (base && byte_offset >= *base + 8 && byte_offset - *base < layout_->contexts * 8) {
+      const uint32_t vmid = static_cast<uint32_t>((byte_offset - *base) / 8);
+      const uint64_t root =
+          join(registers_.read(kHubSegment, layout_->page_table_base_low + 2 * vmid),
+               registers_.read(kHubSegment, layout_->page_table_base_high + 2 * vmid));
+      return [this, vmid, root] { at_hub_->stage_root(vmid, root); };
+    }
+  }
   // gmc_v9_0 flushes an empty GFXHUB before programming VMID 0. An
   // invalidation then has no stale entries. The later ENABLE_CONTEXT
   // write is the point at which this generation starts walking the table.
@@ -221,12 +244,13 @@ void MemoryHubBlockModel::observe_register_write(uint64_t byte_offset, PciMemory
                        (registers_.read(kHubSegment, layout_->context_control) & 1u) != 0;
   if (layout_->context_control != 0 &&
       registers_.resolve(kHubSegment, layout_->context_control) == byte_offset) {
-    if (enabled) {
-      (void)publish_gart(memory);
-    } else if (soc_) {
-      (void)soc_->gpu_vm().clear_gart_binding();
-    }
-    return;
+    return [this, &memory, enabled, config = gart_config()] {
+      if (enabled) {
+        (void)publish_gart(memory, config);
+      } else if (soc_) {
+        (void)soc_->gpu_vm().clear_gart_binding();
+      }
+    };
   }
 
   for (uint32_t engine = 0; engine < kInvalidationEngines; ++engine) {
@@ -238,24 +262,40 @@ void MemoryHubBlockModel::observe_register_write(uint64_t byte_offset, PciMemory
 
     const uint32_t requested = registers_.read(kHubSegment, request_dword) & kVmidRequestMask;
     const uint32_t acknowledge_dword = layout_->acknowledge + engine * kInvalidationEngineStride;
-    uint32_t completed = requested;
-    // VMID 0's GART registers belong to GFXHUB. MMHUB still participates in
-    // the driver's flush protocol, but has no independent translator to
-    // publish from its zero-valued configuration registers.
-    if ((requested & 1u) != 0 && layout_->version.id == IpHardwareId::Gc) {
-      if (enabled && !publish_gart(memory)) {
-        completed &= ~1u;
-      }
+    // Clear any prior completion before returning a deferred operation.
+    // No register or transport lock can be held through VM revocation.
+    {
+      std::lock_guard lock(ack_mutex_);
+      const uint32_t prior = registers_.read(kHubSegment, acknowledge_dword);
+      (void)registers_.write(kHubSegment, acknowledge_dword, prior & ~requested);
     }
+    return [this, &memory, requested, acknowledge_dword, enabled, config = gart_config()] {
+      uint32_t completed = requested;
+      // VMID 0's GART registers belong to GFXHUB. MMHUB still participates in
+      // the driver's flush protocol, but has no independent translator to
+      // publish from its zero-valued configuration registers.
+      if ((requested & 1u) != 0 && layout_->version.id == IpHardwareId::Gc) {
+        if (enabled && !publish_gart(memory, config)) {
+          completed &= ~1u;
+        }
+      }
 
-    // Publication above is synchronous and protected by GpuVm's registry
-    // lock. Only expose completion after the new immutable translator and its
-    // epoch are visible to every MES/SDMA reader.
-    const uint32_t prior = registers_.read(kHubSegment, acknowledge_dword);
-    const uint32_t acknowledge = (prior & ~requested) | completed;
-    (void)registers_.write(kHubSegment, acknowledge_dword, acknowledge);
-    return;
+      if (at_hub_ && layout_->version.id == IpHardwareId::Gc) {
+        for (uint32_t vmid = 1; vmid < layout_->contexts; ++vmid) {
+          if ((requested & (1u << vmid)) && !at_hub_->invalidate_vmid(vmid)) {
+            completed &= ~(1u << vmid);
+          }
+        }
+      }
+      // Publication above is synchronous and protected by GpuVm's registry
+      // lock. Only expose completion after the new immutable translator and its
+      // epoch are visible to every MES/SDMA reader.
+      std::lock_guard lock(ack_mutex_);
+      const uint32_t prior = registers_.read(kHubSegment, acknowledge_dword);
+      (void)registers_.write(kHubSegment, acknowledge_dword, prior | completed);
+    };
   }
+  return {};
 }
 
 } // namespace rocjitsu
