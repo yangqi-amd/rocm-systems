@@ -90,14 +90,15 @@ std::optional<amdgpu::VmTransferToken> terminal_peer_token(std::size_t length,
   return amdgpu::VmTransferToken(std::make_unique<TerminalPeerTransfer>(outcome), length);
 }
 
-// Process peer PTEs select the CU cache policy. Until the translated PCI path
-// can retain and invalidate those cache tags through the guest's hub/TLB
-// invalidation, silently treating a cacheable PTE as uncached would acknowledge
-// a memory operation with the wrong visibility semantics. VMID 0 is the GART
-// path used by MES and SDMA, which does not issue CU cache fills.
-bool unsupported_cacheable_peer_pte(const amdgpu::GpuVmAccess &access,
-                                    const amdgpu::VmTranslation &translation) {
-  return access.info().vmid != 0 && translation.mtype != amdgpu::Mtype::UC;
+// VMID zero (GART) never fills CU cache lines. gfx950's default peer
+// mapping is SYSTEM, SNOOPED, NC. It too can use the deferred no-fill path
+// if the fabric covers the owner's cache. Other cacheable process mappings
+// would need requester tag retention and hub invalidation.
+bool supports_peer_pte(const amdgpu::GpuVmAccess &access, const amdgpu::VmTranslation &translation,
+                       const PeerMemoryFabric &fabric, uint32_t requester, uint32_t owner) {
+  return access.info().vmid == 0 || translation.mtype == amdgpu::Mtype::UC ||
+         (translation.snooped_peer_access && translation.gfx_pte_mtype == amdgpu::GfxPteMtype::NC &&
+          fabric.allows_snooped_peer_access(requester, owner));
 }
 
 /// Hold every mmap-backed SG entry until a mixed target/ordinary transfer has
@@ -464,7 +465,8 @@ VfioDeviceHost::prepare_peer_read(uint64_t requester_generation, uint64_t iova, 
   if (executing_access->retain_effect_gate() != gate) {
     return terminal_peer_token(length, amdgpu::VmAccessOutcome::Revoked);
   }
-  if (unsupported_cacheable_peer_pte(*executing_access, *selected_translation)) {
+  if (!supports_peer_pte(*executing_access, *selected_translation, *fabric_, target_gpu_id_,
+                         prepared.snapshot.owner_gpu_id)) {
     return terminal_peer_token(length, amdgpu::VmAccessOutcome::Faulted);
   }
   auto snapshot = std::move(prepared.snapshot);
@@ -524,7 +526,8 @@ VfioDeviceHost::prepare_peer_write(uint64_t requester_generation, uint64_t iova,
   if (executing_access->retain_effect_gate() != gate) {
     return terminal_peer_token(bytes.size(), amdgpu::VmAccessOutcome::Revoked);
   }
-  if (unsupported_cacheable_peer_pte(*executing_access, *selected_translation)) {
+  if (!supports_peer_pte(*executing_access, *selected_translation, *fabric_, target_gpu_id_,
+                         prepared.snapshot.owner_gpu_id)) {
     return terminal_peer_token(bytes.size(), amdgpu::VmAccessOutcome::Faulted);
   }
   auto snapshot = std::move(prepared.snapshot);
@@ -1261,7 +1264,9 @@ simdojo::DmaAccessOutcome VfioDeviceHost::with_atomic_word(uint64_t guest_phys, 
       if (admission.outcome != amdgpu::VmAccessOutcome::Complete) {
         return DmaAccessOutcome::Unavailable;
       }
-      effect(snapshot.mapped_bytes.get());
+      if (effect(snapshot.mapped_bytes.get())) {
+        fabric_->publish_peer_atomic_write(snapshot.owner_offset, width);
+      }
       return DmaAccessOutcome::Complete;
     }
   }
@@ -1298,14 +1303,17 @@ simdojo::DmaAtomicLoadResult VfioDeviceHost::atomic_load(uint64_t guest_phys, ui
   result.outcome =
       with_atomic_word(guest_phys, width, simdojo::DmaAccess::Read, [&](const std::byte *word) {
         result.value = util::shared_load_word(word, width);
+        return false;
       });
   return result;
 }
 
 simdojo::DmaAccessOutcome VfioDeviceHost::atomic_store(uint64_t guest_phys, uint32_t width,
                                                        uint64_t value) {
-  return with_atomic_word(guest_phys, width, simdojo::DmaAccess::Write,
-                          [=](std::byte *word) { util::shared_store_word(word, width, value); });
+  return with_atomic_word(guest_phys, width, simdojo::DmaAccess::Write, [=](std::byte *word) {
+    util::shared_store_word(word, width, value);
+    return true;
+  });
 }
 
 simdojo::DmaAtomicCompareExchangeResult VfioDeviceHost::compare_exchange(uint64_t guest_phys,
@@ -1319,6 +1327,7 @@ simdojo::DmaAtomicCompareExchangeResult VfioDeviceHost::compare_exchange(uint64_
                          result.observed = expected;
                          result.exchanged = util::shared_compare_exchange_word(
                              word, width, result.observed, desired);
+                         return result.exchanged;
                        });
   return result;
 }

@@ -285,6 +285,7 @@ private:
   [[nodiscard]] std::optional<util::ObservableSharedMutex::ExclusiveGuard> exclude_mapped_copies();
   /// Apply a single shared-word operation while retaining the selected guest
   /// mapping or all overlapping peer grants through the memory effect.
+  /// The operation returns true if it wrote the word.
   template <typename Effect>
   [[nodiscard]] simdojo::DmaAccessOutcome
   with_atomic_word(uint64_t guest_phys, uint32_t width, simdojo::DmaAccess access, Effect effect);
