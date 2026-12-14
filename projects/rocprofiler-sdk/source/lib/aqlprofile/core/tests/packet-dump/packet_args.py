@@ -6,11 +6,12 @@ import shlex
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Dict, List, Tuple
 
 import yaml
 
 
-def default_config_path() -> tuple[Path, str]:
+def default_config_path() -> Tuple[Path, str]:
     for repository_root in Path(__file__).resolve().parents:
         config_path = repository_root / "source/share/rocprofiler-sdk/config.yaml"
         if config_path.is_file():
@@ -51,13 +52,13 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_counters(config_path: Path) -> list[dict]:
+def load_counters(config_path: Path) -> List[dict]:
     with config_path.open(encoding="utf-8") as config_file:
         config = yaml.safe_load(config_file)
     return config["rocprofiler-sdk"]["counters"]
 
 
-def matching_definitions(counter: dict, gfx: str) -> list[dict]:
+def matching_definitions(counter: dict, gfx: str) -> List[dict]:
     return [
         definition
         for definition in counter.get("definitions", [])
@@ -68,7 +69,7 @@ def matching_definitions(counter: dict, gfx: str) -> list[dict]:
 
 
 def append_case(
-    cases: dict[str, list[tuple[str, int]]],
+    cases: Dict[str, List[Tuple[str, int]]],
     block: str,
     name: str,
     event_id: int,
@@ -83,13 +84,13 @@ def is_level_counter(name: str) -> bool:
     return "LEVEL" in name.upper().split("_")
 
 
-def resolve_cases(args: argparse.Namespace, counters: list[dict]) -> tuple[
-    dict[str, list[tuple[str, int]]],
-    dict[str, list[tuple[str, int]]],
+def resolve_cases(args: argparse.Namespace, counters: List[dict]) -> Tuple[
+    Dict[str, List[Tuple[str, int]]],
+    Dict[str, List[Tuple[str, int]]],
 ]:
     requested_block = args.block.upper() if args.block else None
-    cases: dict[str, list[tuple[str, int]]] = defaultdict(list)
-    skipped: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    cases: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+    skipped: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
 
     if args.events:
         counters_by_name = {counter["name"]: counter for counter in counters}
@@ -172,7 +173,7 @@ def resolve_cases(args: argparse.Namespace, counters: list[dict]) -> tuple[
     return cases, skipped
 
 
-def format_event_arguments(events: list[tuple[str, int]]) -> str:
+def format_event_arguments(events: List[Tuple[str, int]]) -> str:
     return ",".join(
         f"{name}:{event_id}"
         for name, event_id in sorted(events, key=lambda event: (event[1], event[0]))
@@ -182,8 +183,8 @@ def format_event_arguments(events: list[tuple[str, int]]) -> str:
 def format_cpp_arguments(
     kind: str,
     gfx: str,
-    cases: dict[str, list[tuple[str, int]]],
-    skipped: dict[str, list[tuple[str, int]]],
+    cases: Dict[str, List[Tuple[str, int]]],
+    skipped: Dict[str, List[Tuple[str, int]]],
 ) -> str:
     arguments = ["--kind", kind, "--gfx", gfx]
     for block in sorted(cases.keys() | skipped.keys()):
@@ -193,7 +194,7 @@ def format_cpp_arguments(
             arguments.extend(("--events", format_event_arguments(cases[block])))
         if skipped[block]:
             arguments.extend(("--skipped-events", format_event_arguments(skipped[block])))
-    return shlex.join(arguments)
+    return " ".join(shlex.quote(argument) for argument in arguments)
 
 
 def main() -> None:
