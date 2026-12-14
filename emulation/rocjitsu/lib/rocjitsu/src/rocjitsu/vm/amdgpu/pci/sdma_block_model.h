@@ -49,6 +49,9 @@ public:
   attach_queue_binding_factory(std::shared_ptr<amdgpu::SdmaQueueBindingFactory> binding_factory) {
     queue_binding_factory_ = std::move(binding_factory);
   }
+  /// @brief Encode a TRAP for this version's interrupt client and ring.
+  [[nodiscard]] std::optional<InterruptEntry> trap(uint32_t engine, uint8_t vmid, uint16_t pasid,
+                                                   uint32_t context) const;
   /// @brief Track RB_ENABLE edges under the PCI register lock. Return the
   /// engine on a falling edge so its binding can be drained outside the lock.
   [[nodiscard]] std::optional<uint32_t> observe_ring_control(uint64_t byte_offset);

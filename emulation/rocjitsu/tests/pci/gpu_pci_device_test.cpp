@@ -1715,7 +1715,8 @@ protected:
     device.local_mem_size = kVramBytes;
     return rocjitsu::gpu_pci_spec_from_config(device, {});
   }
-  GpuDeviceGfx950() : GpuDeviceQueues(spec(), rocjitsu::IsaFamily::Cdna4) {}
+  explicit GpuDeviceGfx950(rocjitsu::GpuPciDeviceSpec config = spec())
+      : GpuDeviceQueues(std::move(config), rocjitsu::IsaFamily::Cdna4) {}
 
   void SetUp() override {
     ASSERT_TRUE(device_.usable());
@@ -1949,8 +1950,28 @@ TEST_F(GpuDeviceGfx950, FlushesEmptyHubThenPublishesOnlyAnEnabledValidGart) {
   EXPECT_EQ(soc_.gpu_vm().lookup(gart)->translation_epoch, epoch + 1);
 }
 
-TEST_F(GpuDeviceGfx950, Sdma4RetiresBothKernelRingsWithHighAddressFirstWriteback) {
+class GpuDeviceGfx950RelocatedNbif : public GpuDeviceGfx950 {
+protected:
+  static constexpr uint32_t kNbifBase = 0xd60;
+
+  GpuDeviceGfx950RelocatedNbif()
+      : GpuDeviceGfx950([] {
+          auto config = spec();
+          for (auto &block : config.discovery.blocks) {
+            if (block.hardware_id == rocjitsu::IpHardwareId::Nbif) {
+              block.register_bases.at(2) = kNbifBase;
+            }
+          }
+          return config;
+        }()) {}
+};
+
+TEST_F(GpuDeviceGfx950RelocatedNbif, BothKernelRingsFlushBeforeTrapAndWriteback) {
   enable_gart();
+  constexpr uint64_t ih = (0x10a0 + 0x80) * 4;
+  write_register_at(ih + 4, static_cast<uint32_t>(kInterruptRing >> 8));
+  write_register_at(ih + 0x18, static_cast<uint32_t>(kInterruptWritePointer));
+  write_register_at(ih, (1u << 28) | 0x20021);
   for (uint32_t engine : {0u, 1u}) {
     const auto reg = [engine](uint32_t offset) { return (0x1260 + engine * 0x600 + offset) * 4; };
     const uint32_t doorbell = 0x800 + engine * 8;
@@ -1967,9 +1988,21 @@ TEST_F(GpuDeviceGfx950, Sdma4RetiresBothKernelRingsWithHighAddressFirstWriteback
     store_qword(kRingPhysical + 4, kApiStatusGpu);
     store_dword(kRingPhysical + 12, 0);
     store_dword(kRingPhysical + 16, payload);
-    ring_doorbell(doorbell, 20);
+    const uint32_t mask = 0x400u << engine;
+    const std::array<uint32_t, 6> flush = {
+        0x34000008, (kNbifBase + 0x107) * 4, (kNbifBase + 0x106) * 4, mask, mask, 10};
+    for (std::size_t i = 0; i < flush.size(); ++i) {
+      store_dword(kRingPhysical + 20 + i * 4, flush[i]);
+    }
+    store_dword(kRingPhysical + 44, 6); // TRAP
+    store_dword(kRingPhysical + 48, payload);
+    ring_doorbell(doorbell, 52);
     ASSERT_TRUE(device_.synchronize_sdma_queue_for_test(engine));
-    EXPECT_EQ(transport_.dword_at(kReadPointerPhysical), 20u);
+    EXPECT_EQ(transport_.dword_at(kReadPointerPhysical), 52u);
+    EXPECT_EQ(transport_.dword_at(kInterruptWritePointer), (engine + 1) * 32);
+    EXPECT_EQ(transport_.dword_at(kInterruptRing + 32 * engine), 0xe008u + engine);
+    EXPECT_EQ(transport_.dword_at(kInterruptRing + 32 * engine + 12), 0u);
+    EXPECT_EQ(transport_.dword_at(kInterruptRing + 32 * engine + 16), payload & 0x0fffffffu);
     EXPECT_EQ(transport_.dword_at(kApiStatusPhysical), payload);
     write_register_at(reg(0x80), 0);
   }

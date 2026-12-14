@@ -73,8 +73,6 @@ constexpr uint8_t kModelledInstance = 0;
 /// @brief GFX CP end-of-pipe interrupt identifiers consumed by KFD.
 constexpr uint8_t kGraphicsInterruptClient = 0x14;
 constexpr uint8_t kCpEndOfPipeSource = 181;
-constexpr uint8_t kSdmaInterruptClient = 0x0a;
-constexpr uint8_t kSdmaTrapSource = 49;
 constexpr uint8_t kUtcl2InterruptClient = 0x1b;
 constexpr uint8_t kUtcl2VmFaultSource = 0;
 constexpr uint8_t kFirstComputeVmid = 1;
@@ -846,17 +844,17 @@ void GpuPciDevice::drain_sdma_pci_effects() {
       case SdmaPciEffectKind::DeliverInterrupt: {
         const uint32_t process_id = request.effect_.process_id;
         const uint32_t engine_id = request.effect_.engine_id;
-        if (process_id > UINT16_MAX) {
+        if (sdma_ == nullptr || process_id > UINT16_MAX) {
           result.outcome = amdgpu::VmAccessOutcome::Malformed;
           break;
         }
-        const bool delivered = deliver_interrupt({.client_id = kSdmaInterruptClient,
-                                                  .source_id = kSdmaTrapSource,
-                                                  .ring_id = static_cast<uint8_t>(engine_id << 4),
-                                                  .vmid = process_id == 0 ? uint8_t{0} : uint8_t{1},
-                                                  .pasid = static_cast<uint16_t>(process_id),
-                                                  .node_id = kFirstXccInterruptNode,
-                                                  .data = {request.effect_.value}});
+        const auto trap = sdma_->trap(engine_id, process_id == 0 ? 0 : 1,
+                                      static_cast<uint16_t>(process_id), request.effect_.value);
+        if (!trap) {
+          result.outcome = amdgpu::VmAccessOutcome::Malformed;
+          break;
+        }
+        const bool delivered = deliver_interrupt(*trap);
         result.outcome =
             delivered ? amdgpu::VmAccessOutcome::Complete : amdgpu::VmAccessOutcome::Faulted;
         break;
@@ -973,6 +971,11 @@ GpuPciDevice::make_sdma_callbacks(const amdgpu::SdmaQueueContext &context) {
     state->ring_generation_ = sdma_->ring_generations()[context.engine_id];
     callbacks.ring_stop = state->ring_stop_.get_token();
     driver_sdma_states_[context.engine_id] = state;
+    const auto *nbif = blocks_.find(IpHardwareId::Nbif, 0);
+    if (nbif && block_profile_->nbif.supports(*nbif) && block_profile_->nbif.sdma_hdp) {
+      callbacks.hdp_registers = block_profile_->nbif.sdma_hdp(
+          IpRegisterWindow(registers_, nbif->register_bases, "SDMA HDP"));
+    }
   }
   callbacks.read_register = [state](uint32_t address) {
     const SdmaPciEffectResult result =

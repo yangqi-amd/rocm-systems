@@ -73,6 +73,18 @@ std::vector<RegisterClaim> SdmaBlockModel::claims() const {
   return claimed;
 }
 
+std::optional<InterruptEntry> SdmaBlockModel::trap(uint32_t engine, uint8_t vmid, uint16_t pasid,
+                                                   uint32_t context) const {
+  if (engine >= layout_.traps.size()) {
+    return std::nullopt;
+  }
+  auto entry = layout_.traps[engine];
+  entry.vmid = vmid;
+  entry.pasid = pasid;
+  entry.data[0] = context;
+  return entry;
+}
+
 bool SdmaBlockModel::reset() {
   teardown_queues();
   for (auto &generation : ring_generations_) {
