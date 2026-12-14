@@ -520,10 +520,15 @@ bool PeerMemoryFabric::can_route(uint32_t requester_gpu_id, uint32_t owner_gpu_i
   return unique_route(requester_gpu_id, owner_gpu_id) != nullptr;
 }
 
+bool PeerMemoryFabric::supports_functional_atomic(uint32_t requester_gpu_id,
+                                                  uint32_t owner_gpu_id) const {
+  const auto *route = unique_route(requester_gpu_id, owner_gpu_id);
+  return route && route->functional_atomics;
+}
+
 bool PeerMemoryFabric::allows_functional_atomic(uint32_t requester_gpu_id,
                                                 uint32_t owner_gpu_id) const {
-  const auto *route = unique_route(requester_gpu_id, owner_gpu_id);
-  if (!route || !route->functional_atomics) {
+  if (!supports_functional_atomic(requester_gpu_id, owner_gpu_id)) {
     return false;
   }
   std::lock_guard lock(state_->mutex);

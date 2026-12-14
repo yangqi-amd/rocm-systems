@@ -193,10 +193,10 @@ public:
   static constexpr uint64_t kLateFailureOffset = 0x12b;
 
   explicit MappedBarTestDevice(bool with_msix = false, uint64_t fd_offset = 0,
-                               bool is_64bit = false)
+                               bool is_64bit = false, simdojo::PcieSpec pcie = {})
       : simdojo::PciDevice("mapped-owner", kTestId),
         backing_(::memfd_create("rj-target-map-test", MFD_CLOEXEC | MFD_ALLOW_SEALING)),
-        with_msix_(with_msix), fd_offset_(fd_offset), is_64bit_(is_64bit) {
+        with_msix_(with_msix), fd_offset_(fd_offset), is_64bit_(is_64bit), pcie_(pcie) {
     struct stat backing_stat = {};
     usable_ = backing_.get() >= 0 &&
               fd_offset_ <= static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - kBarSize &&
@@ -210,6 +210,7 @@ public:
   [[nodiscard]] int fd() const { return backing_.get(); }
   [[nodiscard]] uint64_t backing_id() const { return backing_id_; }
   [[nodiscard]] unsigned bar_calls() const { return bar_calls_.load(); }
+  [[nodiscard]] simdojo::PcieSpec pcie() const override { return pcie_; }
 
   [[nodiscard]] bool seal() const {
     return usable_ &&
@@ -260,6 +261,7 @@ private:
   bool with_msix_ = false;
   uint64_t fd_offset_ = 0;
   bool is_64bit_ = false;
+  simdojo::PcieSpec pcie_;
   uint64_t backing_id_ = 0;
   bool usable_ = false;
   std::atomic<unsigned> bar_calls_{0};
@@ -285,13 +287,14 @@ public:
     bool owner_msix = false;
     uint64_t owner_fd_offset = 0;
     bool owner_64bit = false;
+    simdojo::PcieSpec owner_pcie{};
     rocjitsu::PeerMemoryFabric *fabric = nullptr;
   };
 
   MappedGrantPair() : MappedGrantPair(Config{}) {}
   explicit MappedGrantPair(const Config &config)
       : runtime_(make_runtime_directory("rj-v-")), requester_("requester", kTestId, nullptr),
-        owner_(config.owner_msix, config.owner_fd_offset, config.owner_64bit),
+        owner_(config.owner_msix, config.owner_fd_offset, config.owner_64bit, config.owner_pcie),
         requester_host_(runtime_.path() + "/requester.sock", requester_),
         owner_host_(runtime_.path() + "/owner.sock", owner_) {
     if (runtime_.path().empty() || !owner_.usable() || (config.seal_owner && !owner_.seal())) {
@@ -889,7 +892,16 @@ TEST(VfioTargetGrants, CopiesSealedBackingWithoutCallingFallibleBarAccess) {
 }
 
 TEST(VfioTargetGrants, RefusesPeerAtomicsWhileEndpointCompleterIsUnadvertised) {
-  MappedGrantPair pair;
+  simdojo::Topology topology;
+  auto &fabric =
+      wire_grant_routes(topology, {{"requester",
+                                    "owner",
+                                    101,
+                                    202,
+                                    {"requester", "owner"},
+                                    {rocjitsu::config::SystemLinkClass::InfinityFabric}}});
+  ASSERT_TRUE(fabric.initialize().succeeded());
+  MappedGrantPair pair({.fabric = &fabric});
   ASSERT_TRUE(pair.built());
   rocjitsu::test::VfioUserClient requester;
   rocjitsu::test::VfioUserClient owner;
@@ -919,6 +931,94 @@ TEST(VfioTargetGrants, RefusesPeerAtomicsWhileEndpointCompleterIsUnadvertised) {
   ASSERT_EQ(::pread(pair.owner().fd(), &after, sizeof(after), kOffset),
             static_cast<ssize_t>(sizeof(after)));
   EXPECT_EQ(after, kInitial);
+  fabric.shutdown();
+}
+
+TEST(VfioTargetGrants, PeerAtomicsRequireALiveRouteAndAnAdvertisedWidth) {
+  using simdojo::DmaAccessOutcome;
+  simdojo::Topology topology;
+  auto &fabric =
+      wire_grant_routes(topology, {{"requester",
+                                    "owner",
+                                    101,
+                                    202,
+                                    {"requester", "owner"},
+                                    {rocjitsu::config::SystemLinkClass::InfinityFabric}}});
+  MappedGrantPair pair({.owner_pcie = {.atomic_completer_32 = true}, .fabric = &fabric});
+  ASSERT_TRUE(pair.built());
+  rocjitsu::test::VfioUserClient requester;
+  rocjitsu::test::VfioUserClient owner;
+  ASSERT_TRUE(pair.attach(requester, owner));
+  constexpr uint64_t kIova = 0x3000'0100;
+  ASSERT_TRUE(requester.dma_map(kIova, 0x1000, -1, 0));
+  ASSERT_TRUE(finish_protocol_request(requester));
+  auto &host = pair.requester_host();
+  EXPECT_EQ(host.atomic_store(kIova, 4, 11), DmaAccessOutcome::Faulted);
+  ASSERT_TRUE(fabric.initialize().succeeded());
+  ASSERT_EQ(host.atomic_store(kIova, 4, 11), DmaAccessOutcome::Complete);
+  EXPECT_EQ(host.atomic_load(kIova, 2).outcome, DmaAccessOutcome::Faulted);
+  EXPECT_EQ(host.atomic_load(kIova, 8).outcome, DmaAccessOutcome::Faulted);
+  EXPECT_EQ(host.atomic_store(kIova, 8, 12), DmaAccessOutcome::Faulted);
+  EXPECT_EQ(host.compare_exchange(kIova, 8, 11, 12).outcome, DmaAccessOutcome::Faulted);
+  EXPECT_EQ(host.atomic_load(kIova, 4).value, 11u);
+  fabric.shutdown();
+  EXPECT_EQ(host.atomic_load(kIova, 4).outcome, DmaAccessOutcome::Faulted);
+}
+
+TEST(VfioTargetGrants, PeerAtomicsUpdateOnlyTheGrantedWordAndRespectRevocation) {
+  using simdojo::DmaAccessOutcome;
+  simdojo::Topology topology;
+  auto &fabric =
+      wire_grant_routes(topology, {{"requester",
+                                    "owner",
+                                    101,
+                                    202,
+                                    {"requester", "owner"},
+                                    {rocjitsu::config::SystemLinkClass::InfinityFabric}}});
+  ASSERT_TRUE(fabric.initialize().succeeded());
+  constexpr uint64_t kBase = 0x3000'0000;
+  constexpr uint64_t kOffset = 0x138;
+  constexpr uint64_t kIova = kBase + kOffset;
+  constexpr uint64_t kFdOffset = 0x1000;
+  constexpr uint64_t kInitial = 0x87654321'12345678;
+  MappedGrantPair pair({.owner_fd_offset = kFdOffset,
+                        .owner_pcie = {.atomic_completer_32 = true, .atomic_completer_64 = true},
+                        .fabric = &fabric});
+  ASSERT_TRUE(pair.built());
+  rocjitsu::test::VfioUserClient requester;
+  rocjitsu::test::VfioUserClient owner;
+  ASSERT_TRUE(pair.attach(requester, owner));
+  ASSERT_TRUE(requester.dma_map(kBase, 0x1000, -1, 0));
+  ASSERT_TRUE(finish_protocol_request(requester));
+  auto &host = pair.requester_host();
+  ASSERT_EQ(host.atomic_store(kIova, 8, kInitial), DmaAccessOutcome::Complete);
+  const auto hit = host.compare_exchange(kIova, 4, 0x12345678, 42);
+  EXPECT_EQ(hit.outcome, DmaAccessOutcome::Complete);
+  EXPECT_TRUE(hit.exchanged);
+  EXPECT_EQ(hit.observed, 0x12345678u);
+  const auto miss = host.compare_exchange(kIova, 8, kInitial, 0);
+  EXPECT_EQ(miss.outcome, DmaAccessOutcome::Complete);
+  EXPECT_FALSE(miss.exchanged);
+  constexpr uint64_t kUpdated = 0x87654321'0000002a;
+  EXPECT_EQ(miss.observed, kUpdated);
+  EXPECT_EQ(host.atomic_load(kIova, 8).value, kUpdated);
+  const auto gates = pair.grants().begin_quiesce(1);
+  ASSERT_EQ(gates.size(), 1u);
+  EXPECT_EQ(host.compare_exchange(kIova, 8, kUpdated, 0).outcome, DmaAccessOutcome::Unavailable);
+  pair.grants().end_quiesce(1);
+  ASSERT_TRUE(requester.dma_unmap(kBase, 0x1000));
+  ASSERT_TRUE(finish_protocol_request(requester));
+  EXPECT_EQ(host.atomic_load(kIova, 8).outcome, DmaAccessOutcome::Faulted);
+  ASSERT_TRUE(requester.dma_map(kBase, 0x1000, -1, 0, false));
+  ASSERT_TRUE(finish_protocol_request(requester));
+  EXPECT_EQ(host.atomic_store(kIova, 8, 0), DmaAccessOutcome::Faulted);
+  EXPECT_EQ(host.compare_exchange(kIova, 4, 42, 0).outcome, DmaAccessOutcome::Faulted);
+  uint64_t observed = 0;
+  ASSERT_EQ(::pread(pair.owner().fd(), &observed, sizeof(observed), kFdOffset + kOffset),
+            static_cast<ssize_t>(sizeof(observed)));
+  EXPECT_EQ(observed, kUpdated);
+  EXPECT_EQ(pair.owner().bar_calls(), 0u);
+  fabric.shutdown();
 }
 
 TEST(VfioTargetGrants, ClassifiesOnePeerStepAndRetainsSameIovaTombstone) {

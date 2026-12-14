@@ -180,6 +180,10 @@ public:
   /// submit a request. Call after wire(), while the endpoint is alive.
   [[nodiscard]] bool can_route(uint32_t requester_gpu_id, uint32_t owner_gpu_id) const;
 
+  /// Whether the wired route supports advertising synchronous atomics before startup.
+  [[nodiscard]] bool supports_functional_atomic(uint32_t requester_gpu_id,
+                                                uint32_t owner_gpu_id) const;
+
   /// Whether this live functional route allows a synchronous atomic on shared UC storage.
   [[nodiscard]] bool allows_functional_atomic(uint32_t requester_gpu_id,
                                               uint32_t owner_gpu_id) const;
