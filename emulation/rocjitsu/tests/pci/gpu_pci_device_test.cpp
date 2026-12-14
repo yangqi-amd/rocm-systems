@@ -1761,6 +1761,27 @@ protected:
     }
   }
 
+  static constexpr uint64_t rlc(uint32_t index, uint32_t offset) {
+    return (0x1260 + (index / 8) * 0x600 + 0x130 + (index % 8) * 0x58 + offset) * 4;
+  }
+
+  void program_rlc(uint32_t index, uint32_t doorbell, uint32_t vmid = 3) {
+    const uint32_t control = (vmid << 24) | (1u << 12) | (10u << 1);
+    write_register_at(rlc(index, 0), control);
+    ASSERT_EQ(read_register_at(rlc(index, 0x11)) & 4u, 4u);
+    write_register_at(rlc(index, 0x2b), doorbell);
+    write_register_at(rlc(index, 0x12), 0x10000000);
+    write_register_at(rlc(index, 3), 0);
+    write_register_at(rlc(index, 4), 0);
+    write_register_at(rlc(index, 5), 0);
+    write_register_at(rlc(index, 6), 0);
+    write_register_at(rlc(index, 1), 0x10000 >> 8);
+    write_register_at(rlc(index, 2), 0);
+    write_register_at(rlc(index, 9), 0x11000);
+    write_register_at(rlc(index, 8), 0);
+    write_register_at(rlc(index, 0), control | 1);
+  }
+
   void program_compute_queue(bool aql) {
     write_register_at(gc(0x22), 4);
     write_register_at(gc(0x1248), 3);
@@ -2259,6 +2280,100 @@ TEST_F(GpuDeviceGfx950RelocatedNbif, BothKernelRingsFlushBeforeTrapAndWriteback)
     EXPECT_EQ(transport_.dword_at(kApiStatusPhysical), payload);
     write_register_at(reg(0x80), 0);
   }
+}
+
+TEST_F(GpuDeviceGfx950, Sdma4UserQueuesWriteThroughTheirVmidAndTrapOnTheirOwnRing) {
+  program_process(false);
+  program_ih();
+  for (uint32_t engine : {0u, 1u}) {
+    const uint32_t slot = engine * 8 + 7;
+    const uint32_t doorbell = 0x600 + engine * 8;
+    const uint32_t value = 0xcafe + engine;
+    store_qword(kReadPointerPhysical, 0);
+    ASSERT_NO_FATAL_FAILURE(program_rlc(slot, doorbell));
+    ASSERT_EQ(soc_.sdma_queue_scheduler().active_queues(), 1u);
+    store_dword(kRingPhysical, 2); // WRITE_LINEAR
+    store_qword(kRingPhysical + 4, 0x12000);
+    store_dword(kRingPhysical + 12, 0);
+    store_dword(kRingPhysical + 16, value);
+    store_dword(kRingPhysical + 20, 6); // TRAP
+    store_dword(kRingPhysical + 24, value);
+    ring_doorbell(doorbell, 28);
+    ASSERT_TRUE(drain_until([&] { return transport_.dword_at(kReadPointerPhysical) == 28; }));
+    EXPECT_EQ(transport_.dword_at(kRingFencePhysical), value);
+    EXPECT_EQ(transport_.dword_at(kInterruptWritePointer), (engine + 1) * 32);
+    EXPECT_EQ(transport_.dword_at(kInterruptRing + 32 * engine), 0x0309e008u + engine);
+    EXPECT_EQ(transport_.dword_at(kInterruptRing + 32 * engine + 12), 42u);
+    EXPECT_EQ(transport_.dword_at(kInterruptRing + 32 * engine + 16), value);
+    write_register_at(rlc(slot, 0), 0);
+    EXPECT_EQ(read_register_at(rlc(slot, 0x11)) & 4u, 4u);
+    EXPECT_EQ(read_register_at(rlc(slot, 3)), 28u);
+    EXPECT_EQ(read_register_at(rlc(slot, 4)), 0u);
+    EXPECT_EQ(soc_.sdma_queue_scheduler().active_queues(), 0u);
+    // KFD turns RB_ENABLE back on with the doorbell disabled after destroy.
+    write_register_at(rlc(slot, 0x12), 0);
+    write_register_at(rlc(slot, 0), 1);
+    EXPECT_EQ(soc_.sdma_queue_scheduler().active_queues(), 0u);
+  }
+}
+
+TEST_F(GpuDeviceGfx950, Sdma4DoorbellDoesNotCrossUnbindOrReset) {
+  program_process();
+  ASSERT_NO_FATAL_FAILURE(program_rlc(0, 0x620, 0));
+  EXPECT_EQ(soc_.sdma_queue_scheduler().active_queues(), 0u);
+  ASSERT_NO_FATAL_FAILURE(program_rlc(0, 0x620, 5));
+  EXPECT_EQ(soc_.sdma_queue_scheduler().active_queues(), 0u);
+  ASSERT_NO_FATAL_FAILURE(program_rlc(0, 0x620));
+  ASSERT_EQ(soc_.sdma_queue_scheduler().active_queues(), 1u);
+  auto raw = std::bit_cast<std::array<std::byte, 8>>(uint64_t{4});
+  ASSERT_EQ(device_.bar_access(rocjitsu::GpuPciDevice::kDoorbellBar, raw, 0x620, true), 8);
+  write_register_at(rlc(0, 0), 0);
+  ASSERT_NO_FATAL_FAILURE(program_rlc(0, 0x620));
+  device_.drain_doorbell_inbox_for_test();
+  ASSERT_TRUE(soc_.sdma_queue_scheduler().synchronize_queue_for_test(3, 0xfffd0000u));
+  EXPECT_EQ(transport_.dword_at(kReadPointerPhysical), 0u);
+  ring_doorbell(0x620, 4);
+  ASSERT_TRUE(drain_until([&] { return transport_.dword_at(kReadPointerPhysical) == 4; }));
+  ASSERT_TRUE(device_.reset(simdojo::ResetKind::FunctionLevel).succeeded());
+  EXPECT_EQ(soc_.sdma_queue_scheduler().active_queues(), 0u);
+  EXPECT_EQ(read_register_at(rlc(0, 0x11)), 4u);
+}
+
+TEST_F(GpuDeviceGfx950, Sdma4UserRingCannotIssueDriverRegisterWrites) {
+  program_process();
+  ASSERT_NO_FATAL_FAILURE(program_rlc(0, 0x600));
+  ASSERT_EQ(soc_.sdma_queue_scheduler().active_queues(), 1u);
+  store_dword(kRingPhysical, 0xf000000eu); // SRBM_WRITE with all four byte enables.
+  store_dword(kRingPhysical + 4, static_cast<uint32_t>(rlc(0, 0x2b) / 4));
+  store_dword(kRingPhysical + 8, 0x800);
+  ring_doorbell(0x600, 12);
+  EXPECT_FALSE(soc_.sdma_queue_scheduler().synchronize_queue_for_test(
+      3, 0xfffd0000u, [&] { device_.drain_doorbell_inbox_for_test(); }));
+  EXPECT_EQ(read_register_at(rlc(0, 0x2b)), 0x600u);
+  EXPECT_EQ(device_.sdma_pci_effect_count_for_test(), 0u);
+  write_register_at(rlc(0, 0), 0);
+  EXPECT_EQ(soc_.sdma_queue_scheduler().active_queues(), 0u);
+}
+
+TEST_F(GpuDeviceGfx950, Sdma4ActivationCannotOutliveItsResetEpoch) {
+  program_process();
+  ASSERT_NO_FATAL_FAILURE(program_rlc(0, 0x600));
+  const uint32_t control = read_register_at(rlc(0, 0));
+  write_register_at(rlc(0, 0), 0);
+  auto raw = std::bit_cast<std::array<std::byte, 4>>(control);
+  std::function<void()> activate;
+  ASSERT_EQ(device_.begin_bar_access(rocjitsu::GpuPciDevice::kRegisterBar, raw, rlc(0, 0), true,
+                                     activate),
+            4);
+  ASSERT_TRUE(activate);
+  ASSERT_TRUE(device_.reset(simdojo::ResetKind::FunctionLevel).succeeded());
+  program_process();
+  ASSERT_NO_FATAL_FAILURE(program_rlc(0, 0x700));
+  activate();
+  ASSERT_EQ(soc_.sdma_queue_scheduler().active_queues(), 1u);
+  EXPECT_EQ(read_register_at(rlc(0, 0x2b)), 0x700u);
+  ring_doorbell(0x700, 4);
+  ASSERT_TRUE(drain_until([&] { return transport_.dword_at(kReadPointerPhysical) == 4; }));
 }
 
 TEST_F(GpuDeviceGfx950, UsesOss4RingAddressAndBusEncoding) {
@@ -6018,6 +6133,35 @@ TEST(GpuDeviceDiscovery, RejectsQueueFrontendsFromADifferentArchitecture) {
   ASSERT_TRUE(rocjitsu::GpuPciDevice("baseline", spec, nullptr, &gfx950).usable());
   rocjitsu::SoC gfx1250("gfx1250", &memory, rocjitsu::IsaFamily::Cdna5);
   EXPECT_FALSE(rocjitsu::GpuPciDevice("wrong-hqd", spec, nullptr, &gfx1250).usable());
+}
+
+TEST(GpuDeviceDiscovery, DirectQueueRegistersRequireAMatchingFrontend) {
+  rocjitsu::config::KfdDeviceConfig device;
+  device.gfx_target_version = 90500;
+  device.local_mem_size = kVramBytes;
+  const auto direct = rocjitsu::gpu_pci_spec_from_config(device, {});
+  ASSERT_TRUE(rocjitsu::GpuPciDevice("direct", direct, nullptr).usable());
+  const auto mes = gfx1250_spec();
+  ASSERT_TRUE(rocjitsu::GpuPciDevice("mes", mes, nullptr).usable());
+  for (const auto id : {rocjitsu::IpHardwareId::AtHub, rocjitsu::IpHardwareId::Sdma0}) {
+    SCOPED_TRACE(static_cast<uint16_t>(id));
+    // Give each frontend the other one's register protocol, keeping its own
+    // register bases and instance count.
+    for (const auto *destination : {&direct, &mes}) {
+      auto mixed = *destination;
+      const auto &source = destination == &direct ? mes : direct;
+      const auto *other = rocjitsu::IpBlockIndex(source.discovery).find(id, 0);
+      ASSERT_NE(other, nullptr);
+      for (auto &block : mixed.discovery.blocks) {
+        if (block.hardware_id == id) {
+          block.major = other->major;
+          block.minor = other->minor;
+          block.revision = other->revision;
+        }
+      }
+      EXPECT_FALSE(rocjitsu::GpuPciDevice("mixed", mixed, nullptr).usable());
+    }
+  }
 }
 
 TEST(GpuDeviceDiscovery, RequiresGraphicsInstanceZeroForTheQueueFrontend) {

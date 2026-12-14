@@ -48,6 +48,7 @@ class SoC;
 class MesBlockModel;
 class AtHubBlockModel;
 class HqdBlockModel;
+class SdmaUserQueueBlockModel;
 class SdmaBlockModel;
 class SmuBlockModel;
 struct PciBlockProfile;
@@ -362,6 +363,7 @@ private:
     uint32_t value = 0;
     uint32_t process_id = 0;
     uint32_t engine_id = 0;
+    uint8_t ring_id = 0;
 
     friend bool operator==(const SdmaPciEffect &, const SdmaPciEffect &) = default;
   };
@@ -438,6 +440,8 @@ private:
   void enqueue_doorbell_retry(const DoorbellNotification &notification, IpBlockModel *model,
                               simdojo::Tick now, simdojo::Tick backoff);
   void discard_doorbell_retry(const DoorbellNotification &notification, IpBlockModel *model);
+  [[nodiscard]] DoorbellDisposition submit_direct_queue(amdgpu::QueueHandle queue, uint64_t value,
+                                                        std::size_t width);
   [[nodiscard]] DoorbellDisposition submit_doorbell(const DoorbellNotification &notification,
                                                     IpBlockModel &model);
   [[nodiscard]] bool same_doorbell_retry_target(const DoorbellRetry &retry,
@@ -579,6 +583,7 @@ private:
   MesBlockModel *mes_ = nullptr;
   AtHubBlockModel *at_hub_ = nullptr;
   HqdBlockModel *hqd_ = nullptr;
+  SdmaUserQueueBlockModel *sdma_user_queues_ = nullptr;
   SdmaBlockModel *sdma_ = nullptr;
   SmuBlockModel *smu_ = nullptr;
   NbifHdpBlockModel *hdp_ = nullptr;

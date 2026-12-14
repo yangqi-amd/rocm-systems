@@ -20,6 +20,7 @@
 #include "rocjitsu/vm/amdgpu/pci/nbif_hdp_block_model.h"
 #include "rocjitsu/vm/amdgpu/pci/pci_boot_firmware.h"
 #include "rocjitsu/vm/amdgpu/pci/sdma_block_model.h"
+#include "rocjitsu/vm/amdgpu/pci/sdma_user_queue_block_model.h"
 #include "rocjitsu/vm/amdgpu/pci/smu_block_model.h"
 #include "rocjitsu/vm/amdgpu/sdma_queue_binding_factory.h"
 #include "rocjitsu/vm/soc.h"
@@ -332,6 +333,9 @@ bool GpuPciDevice::shutdown_frontend() {
   if (at_hub_) {
     at_hub_->attach(nullptr, nullptr, {});
   }
+  if (sdma_user_queues_) {
+    sdma_user_queues_->attach(nullptr, nullptr, nullptr);
+  }
   if (hqd_ != nullptr) {
     hqd_->attach_soc(nullptr, nullptr);
   }
@@ -538,6 +542,9 @@ void GpuPciDevice::build_block_models() {
       at_hub_ = at_hub;
       at_hub_->attach(soc_ ? &soc_->gpu_vm() : nullptr, this, interrupt_subscription_.sink());
     }
+    if (auto *sdma_user_queues = dynamic_cast<SdmaUserQueueBlockModel *>(model.get())) {
+      sdma_user_queues_ = sdma_user_queues;
+    }
     if (auto *hqd = dynamic_cast<HqdBlockModel *>(model.get())) {
       hqd->attach_soc(soc_, this, [this] {
         if (engine() && !hqd_retry_scheduled_.exchange(true)) {
@@ -588,12 +595,24 @@ void GpuPciDevice::build_block_models() {
       models_complete_ = false;
     }
     hqd_->attach_at_hub(at_hub_);
+    if (sdma_user_queues_) {
+      sdma_user_queues_->attach(soc_, at_hub_, sdma_queue_binding_factory_);
+    } else if (sdma_) {
+      util::Logger::warn(
+          std::format("{}: register-programmed SDMA queues require user-queue registers", name()));
+      models_complete_ = false;
+    }
     for (const OwnedBlockModel &owned : models_) {
       if (auto *hub = dynamic_cast<MemoryHubBlockModel *>(owned.model_.get())) {
         hqd_->attach_hub(*hub);
         hub->attach_at_hub(at_hub_);
       }
     }
+  }
+
+  if (mes_ && (at_hub_ || sdma_user_queues_)) {
+    util::Logger::warn(std::format("{}: MES cannot service direct queue registers", name()));
+    models_complete_ = false;
   }
 
   // GC and SDMA can share segment bases. Their absolute register claims
@@ -613,9 +632,10 @@ bool GpuPciDevice::teardown_frontend_queues() {
   if (sdma_ != nullptr) {
     sdma_->teardown_queues();
   }
+  const bool sdma_user_queues_complete = !sdma_user_queues_ || sdma_user_queues_->teardown_queues();
   const bool direct_complete = !hqd_ || hqd_->teardown_queues();
   const bool mappings_released = !at_hub_ || at_hub_->teardown();
-  return mes_complete && direct_complete && mappings_released;
+  return mes_complete && sdma_user_queues_complete && direct_complete && mappings_released;
 }
 
 GpuPciDevice::SdmaPciEffectResult
@@ -881,11 +901,22 @@ void GpuPciDevice::drain_sdma_pci_effects() {
           result.outcome = amdgpu::VmAccessOutcome::Malformed;
           break;
         }
-        const auto trap = sdma_->trap(engine_id, process_id == 0 ? 0 : 1,
-                                      static_cast<uint16_t>(process_id), request.effect_.value);
+        auto trap = sdma_->trap(engine_id, process_id == 0 ? 0 : 1,
+                                static_cast<uint16_t>(process_id), request.effect_.value);
         if (!trap) {
           result.outcome = amdgpu::VmAccessOutcome::Malformed;
           break;
+        }
+        if (sdma_user_queues_ && process_id != 0) {
+          const auto pasid =
+              interrupts_ ? interrupts_->lookup_pasid(process_id, true) : std::nullopt;
+          if (!pasid) {
+            result.outcome = amdgpu::VmAccessOutcome::Faulted;
+            break;
+          }
+          trap->vmid = static_cast<uint8_t>(process_id);
+          trap->pasid = *pasid;
+          trap->ring_id = request.effect_.ring_id;
         }
         const bool delivered = deliver_interrupt(*trap);
         result.outcome =
@@ -914,6 +945,10 @@ void GpuPciDevice::drain_sdma_pci_effects() {
       continue;
     }
     if (progress.queue_id != (0xffff0000u | progress.engine_id)) {
+      if (sdma_user_queues_) {
+        sdma_user_queues_->update_progress(progress.queue_id, progress.ring_generation,
+                                           progress.consumer_cursor);
+      }
       continue;
     }
     const std::lock_guard command_lock(register_command_mutex_);
@@ -1010,24 +1045,33 @@ GpuPciDevice::make_sdma_callbacks(const amdgpu::SdmaQueueContext &context) {
           IpRegisterWindow(registers_, nbif->register_bases, "SDMA HDP"));
     }
   }
-  callbacks.read_register = [state](uint32_t address) {
-    const SdmaPciEffectResult result =
-        state->request(state, {.kind = SdmaPciEffectKind::ReadRegister, .address = address});
-    return amdgpu::SdmaPacketRegisterReadResult{.outcome = result.outcome, .value = result.value};
-  };
-  callbacks.write_register = [state](uint32_t address, uint32_t value) {
-    return state
-        ->request(state,
-                  {.kind = SdmaPciEffectKind::WriteRegister, .address = address, .value = value})
-        .outcome;
-  };
-  callbacks.deliver_interrupt = [state, process_id = context.process_id,
+  const bool user_rlc = sdma_user_queues_ && context.process_id != 0;
+  if (user_rlc) {
+    // A missing register poll hook denotes an already satisfied wait.
+    // Explicitly reject privileged MMIO from a user ring instead.
+    callbacks.read_register = [](uint32_t) { return amdgpu::SdmaPacketRegisterReadResult{}; };
+  } else {
+    callbacks.read_register = [state](uint32_t address) {
+      const SdmaPciEffectResult result =
+          state->request(state, {.kind = SdmaPciEffectKind::ReadRegister, .address = address});
+      return amdgpu::SdmaPacketRegisterReadResult{.outcome = result.outcome, .value = result.value};
+    };
+    callbacks.write_register = [state](uint32_t address, uint32_t value) {
+      return state
+          ->request(state,
+                    {.kind = SdmaPciEffectKind::WriteRegister, .address = address, .value = value})
+          .outcome;
+    };
+  }
+  const uint8_t ring_id = user_rlc ? sdma_user_queues_->ring_id(context.queue_id) : 0;
+  callbacks.deliver_interrupt = [state, process_id = context.process_id, ring_id,
                                  engine_id = context.engine_id](uint32_t data) {
     return state
         ->request(state, {.kind = SdmaPciEffectKind::DeliverInterrupt,
                           .value = data,
                           .process_id = process_id,
-                          .engine_id = engine_id})
+                          .engine_id = engine_id,
+                          .ring_id = ring_id})
         .outcome;
   };
   callbacks.timestamp = [arch = soc_ ? soc_->arch() : rocjitsu::IsaFamily::Invalid] {
@@ -1038,13 +1082,14 @@ GpuPciDevice::make_sdma_callbacks(const amdgpu::SdmaQueueContext &context) {
 
 std::function<void(const amdgpu::SdmaQueueProgress &)>
 GpuPciDevice::make_sdma_progress_observer(const amdgpu::SdmaQueueContext &context) {
-  // MES-created queues share this binding factory but do not have an SDMA register
-  // shadow. Their consumer pointer is already published through GPU memory.
-  if (sdma_ == nullptr || context.process_id != 0 ||
-      context.queue_id != (0xffff0000u | context.engine_id)) {
-    return {};
+  std::optional<uint64_t> ring_generation;
+  if (sdma_user_queues_ && context.process_id != 0) {
+    ring_generation = sdma_user_queues_->binding_generation(context.queue_id);
+  } else if (sdma_ && context.process_id == 0 &&
+             context.queue_id == (0xffff0000u | context.engine_id)) {
+    ring_generation = sdma_->bound_ring_generation(context.engine_id);
   }
-  const auto ring_generation = sdma_->bound_ring_generation(context.engine_id);
+  // MES-owned queues only publish their consumer pointer through GPU memory.
   if (!ring_generation) {
     return {};
   }
@@ -1214,6 +1259,17 @@ int64_t GpuPciDevice::begin_bar_access(int bar, std::span<std::byte> buf, uint64
     return -1;
   }
 
+  // Reset clears both hardware slots and the register file. Include BAR
+  // staging in the drain, then let the completion reacquire its own epoch
+  // after the transport lock has been released.
+  FrontendOperationLease staging;
+  if (write && (bar == kRegisterBar || bar == kDoorbellBar)) {
+    staging = acquire_frontend_operation();
+    if (!staging) {
+      return -1;
+    }
+  }
+
   switch (bar) {
   case kRegisterBar:
     return access_registers(buf, offset, write, completion);
@@ -1264,7 +1320,10 @@ void GpuPciDevice::enqueue_doorbell_notification(uint64_t byte_offset, uint64_t 
   const std::shared_ptr<simdojo::PciTransportSession> session = transport_session();
   // A delayed notification must never target a later occupant of the
   // same hardware slot. The registry checks this handle at submission.
-  const auto direct_queue = hqd_ ? hqd_->doorbell_queue(byte_offset) : amdgpu::QueueHandle{};
+  auto direct_queue = hqd_ ? hqd_->doorbell_queue(byte_offset) : amdgpu::QueueHandle{};
+  if (!direct_queue && sdma_user_queues_) {
+    direct_queue = sdma_user_queues_->doorbell_queue(byte_offset);
+  }
   bool wake = false;
   {
     const std::lock_guard lock(doorbell_inbox_mutex_);
@@ -1328,10 +1387,31 @@ void GpuPciDevice::finish_frontend_operation() {
   }
 }
 
+DoorbellDisposition GpuPciDevice::submit_direct_queue(amdgpu::QueueHandle queue, uint64_t value,
+                                                      std::size_t width) {
+  if (!queue || !soc_ || (width != 4 && width != 8)) {
+    return DoorbellDisposition::Ignored;
+  }
+  const auto result = soc_->queue_registry().submit_producer(queue, value);
+  if (!result.found) {
+    return DoorbellDisposition::Ignored;
+  }
+  return amdgpu::doorbell_disposition(result.status);
+}
+
 DoorbellDisposition GpuPciDevice::submit_doorbell(const DoorbellNotification &notification,
                                                   IpBlockModel &model) {
   if (&model == hqd_) {
-    return hqd_->submit(notification.direct_queue_, notification.value_, notification.width_);
+    // A preempt blocked on an SDMA effect temporarily reopens its registry
+    // handle. Do not extend a retired slot through an earlier notification.
+    if (!notification.direct_queue_ ||
+        (hqd_->doorbell_queue(notification.byte_offset_) != notification.direct_queue_ &&
+         (!sdma_user_queues_ || sdma_user_queues_->doorbell_queue(notification.byte_offset_) !=
+                                    notification.direct_queue_))) {
+      return DoorbellDisposition::Ignored;
+    }
+    return submit_direct_queue(notification.direct_queue_, notification.value_,
+                               notification.width_);
   }
   if (&model == sdma_) {
     const std::lock_guard command_lock(register_command_mutex_);
@@ -1705,6 +1785,10 @@ bool GpuPciDevice::store_register(uint64_t byte_offset, uint32_t value,
     for (const OwnedBlockModel &owned : models_) {
       if (auto change = owned.model_->begin_register_write(byte_offset, value, *this)) {
         const std::lock_guard lock(doorbell_inbox_mutex_);
+        if (!doorbell_admission_open_) {
+          // Reset now owns the staged register state.
+          return true;
+        }
         completion = [this, epoch = doorbell_reset_epoch_, change = std::move(change)] {
           if (auto frontend = acquire_frontend_operation(epoch)) {
             change();
