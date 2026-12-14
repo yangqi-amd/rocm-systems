@@ -85,6 +85,11 @@ public:
   [[nodiscard]] bool can_destroy() const {
     return !continuation_.has_partial_effects() && !publication_pending();
   }
+  /// A direct scheduler can restore the unchanged cursor and fetch this
+  /// root instruction again. No owner request or writeback may be lost.
+  [[nodiscard]] bool restartable_wait() const {
+    return !publication_pending() && (pending_retirement_ || continuation_.waiting_on_root_poll());
+  }
   [[nodiscard]] bool publication_pending() const { return cursor_journal_.publication_pending(); }
   [[nodiscard]] uint64_t cursor() const { return cursor_journal_.cursor(); }
   [[nodiscard]] std::optional<uint64_t> initialized_cursor() const {

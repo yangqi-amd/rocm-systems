@@ -912,6 +912,106 @@ TEST_F(SdmaQueueSchedulerTest, GracefulDetachPreservesBlockedPacketStateUntilItD
   EXPECT_TRUE(gpu_vm_.unregister_address_space(address_space_));
 }
 
+TEST_F(SdmaQueueSchedulerTest, BusyPreemptNotifiesWhenUnchangedCursorIsFinallyPublished) {
+  memory_->store<uint32_t>(kRing, 0);
+  const auto publish = std::make_shared<std::atomic<bool>>(false);
+  const auto events = std::make_shared<std::atomic<unsigned>>(0);
+  SdmaPacketCallbacks callbacks;
+  callbacks.admit_memory_ingress = [publish](const GpuVmAccess &,
+                                             std::span<const MemoryIngressSpan> spans) {
+    for (const auto &span : spans) {
+      if (span.address == kReadPointer && span.access == VmAccessKind::Write && !publish->load()) {
+        return MemoryIngressAdmission{.outcome = VmAccessOutcome::Unavailable, .permit = {}};
+      }
+    }
+    return MemoryIngressAdmission{};
+  };
+  const auto queue = scheduler_.attach(queue_info(), std::move(callbacks),
+                                       [events](const SdmaQueueProgress &progress) {
+                                         if (!progress.terminal && progress.consumer_cursor == 4) {
+                                           ++*events;
+                                         }
+                                       });
+  ASSERT_TRUE(queue);
+  ASSERT_EQ(scheduler_.notify(queue, 4), QueueSubmissionStatus::Accepted);
+  ASSERT_TRUE(wait_until([&] { return events->load() == 1; }));
+  QueuePreemptionState saved;
+  ASSERT_EQ(scheduler_.prepare_detach(queue, QueueCloseMode::Preempt, &saved),
+            QueuePrepareCloseStatus::Busy);
+  EXPECT_EQ(memory_->load<uint64_t>(kReadPointer), 0u);
+  publish->store(true);
+  ASSERT_TRUE(wait_until([&] { return events->load() == 2; }));
+  EXPECT_EQ(memory_->load<uint64_t>(kReadPointer), 4u);
+  EXPECT_EQ(scheduler_.prepare_detach(queue, QueueCloseMode::Preempt, &saved),
+            QueuePrepareCloseStatus::Ready);
+  EXPECT_EQ(saved.consumer_cursor, 4u);
+}
+
+TEST_F(SdmaQueueSchedulerTest, DirectVmidPreemptsAtPollWithoutReplayingThePreviousFence) {
+  constexpr uint32_t poll = 0x300;
+  constexpr uint32_t destination = 0x308;
+  const std::array<uint32_t, 4> fence = {5, destination, 0, 17};
+  const std::array<uint32_t, 6> wait = {8u | (1u << 31) | (3u << 28), poll, 0, 1, UINT32_MAX, 0};
+  memory_->store(kRing, fence);
+  memory_->store(kRing + sizeof(fence), wait);
+  GpuQueueRegistry queues(gpu_vm_);
+  auto info = registration_info();
+  info.identity.process_identity_kind = ProcessIdentityKind::Vmid;
+  info.binding_factory = std::make_shared<SdmaQueueBindingFactory>(scheduler_);
+  const QueueHandle queue = queues.register_queue(info);
+  ASSERT_TRUE(queue);
+  ASSERT_TRUE(queues.submit_producer(queue, sizeof(fence) + sizeof(wait)));
+  ASSERT_TRUE(wait_until([&] { return memory_->atomic_load_attempts_at(poll) != 0; }));
+  const auto result = queues.unregister_queue(queue, QueueCloseMode::Preempt);
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result.preemption.consumer_cursor, sizeof(fence));
+  EXPECT_EQ(memory_->load<uint64_t>(kReadPointer), sizeof(fence));
+  EXPECT_EQ(memory_->load<uint32_t>(destination), 17u);
+}
+
+TEST_F(SdmaQueueSchedulerTest, DirectQueueCanSuspendBeforeMissingConditionalInput) {
+  constexpr uint32_t condition = 0x300;
+  const std::array<uint32_t, 5> conditional = {9, condition, 0, 1, 7};
+  memory_->store(kRing, conditional);
+  auto info = queue_info();
+  info.restart_waits_on_preempt = true;
+  const auto queue = scheduler_.attach(info, {});
+  ASSERT_TRUE(queue);
+  ASSERT_EQ(scheduler_.notify(queue, sizeof(conditional)), QueueSubmissionStatus::Accepted);
+  ASSERT_TRUE(wait_until([&] { return memory_->read_attempts() != 0; }));
+  QueuePreemptionState saved;
+  EXPECT_EQ(scheduler_.prepare_detach(queue, QueueCloseMode::Preempt, &saved),
+            QueuePrepareCloseStatus::Ready);
+  EXPECT_EQ(saved.consumer_cursor, 0u);
+  EXPECT_EQ(memory_->load<uint64_t>(kReadPointer), 0u);
+}
+
+TEST_F(SdmaQueueSchedulerTest, DirectQueuesDoNotDiscardCommittedIndirectChildrenOnPreempt) {
+  constexpr uint32_t indirect = 0x200;
+  constexpr uint32_t poll = 0x300;
+  constexpr uint32_t destination = 0x308;
+  const std::array<uint32_t, 6> root = {4, indirect, 0, 10, 0, 0};
+  const std::array<uint32_t, 4> fence = {5, destination, 0, 17};
+  const std::array<uint32_t, 6> wait = {8u | (1u << 31) | (3u << 28), poll, 0, 1, UINT32_MAX, 0};
+  memory_->store(kRing, root);
+  memory_->store(indirect, fence);
+  memory_->store(indirect + sizeof(fence), wait);
+  auto info = queue_info();
+  info.restart_waits_on_preempt = true;
+  const auto queue = scheduler_.attach(info, {});
+  ASSERT_TRUE(queue);
+  ASSERT_EQ(scheduler_.notify(queue, sizeof(root)), QueueSubmissionStatus::Accepted);
+  ASSERT_TRUE(wait_until([&] { return memory_->atomic_load_attempts_at(poll) != 0; }));
+  ASSERT_EQ(scheduler_.prepare_detach(queue, QueueCloseMode::Preempt),
+            QueuePrepareCloseStatus::Busy);
+  memory_->store<uint32_t>(destination, 42);
+  memory_->store<uint32_t>(poll, 1);
+  ASSERT_TRUE(wait_until([&] { return memory_->load<uint64_t>(kReadPointer) == sizeof(root); }));
+  EXPECT_EQ(memory_->load<uint32_t>(destination), 42u);
+  EXPECT_EQ(scheduler_.prepare_detach(queue, QueueCloseMode::Preempt),
+            QueuePrepareCloseStatus::Ready);
+}
+
 TEST_F(SdmaQueueSchedulerTest, DestroyPreservesRetiredPacketUntilCursorIsPublished) {
   constexpr uint32_t destination = 0x300;
   const std::array<uint32_t, 4> fence = {5, destination, 0, 17};

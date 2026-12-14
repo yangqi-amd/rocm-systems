@@ -148,7 +148,9 @@ SdmaQueueBindingFactory::create_binding(const QueueRegistrationRequest &request)
                           .doorbell_base = request.doorbell.host_base,
                           .last_doorbell = request.doorbell.last_value,
                           .host_accessible = request.doorbell.mode == QueueDoorbellMode::HostPolled,
-                          .initially_terminal = request.initially_terminal},
+                          .initially_terminal = request.initially_terminal,
+                          .restart_waits_on_preempt =
+                              request.identity.process_identity_kind == ProcessIdentityKind::Vmid},
                          std::move(callbacks), std::move(progress_observer));
   if (!handle) {
     return {};
