@@ -9,6 +9,7 @@
 #include "rocjitsu/vm/amdgpu/hsa_clock.h"
 #include "rocjitsu/vm/amdgpu/pci/block_model_registry.h"
 #include "rocjitsu/vm/amdgpu/pci/graphics_block_model.h"
+#include "rocjitsu/vm/amdgpu/pci/hqd_block_model.h"
 #include "rocjitsu/vm/amdgpu/pci/interrupt_block_model.h"
 #include "rocjitsu/vm/amdgpu/pci/ip_discovery.h"
 #include "rocjitsu/vm/amdgpu/pci/ip_discovery_profile.h"
@@ -309,7 +310,7 @@ bool GpuPciDevice::shutdown_frontend() {
   shutdown_transport();
   interrupt_subscription_.reset();
   const bool queues_released = teardown_frontend_queues();
-  const bool gart_cleared = soc_ == nullptr || soc_->gpu_vm().clear_gart_binding();
+  const bool gart_cleared = !usable_ || soc_ == nullptr || soc_->gpu_vm().clear_gart_binding();
   if (!queues_released || !gart_cleared) {
     util::Logger::warn(
         std::format("{}: PCI frontend state was not fully released during shutdown", name()));
@@ -324,6 +325,9 @@ bool GpuPciDevice::shutdown_frontend() {
     if (auto *hdp = dynamic_cast<NbifHdpBlockModel *>(owned.model_.get()); hdp != nullptr) {
       hdp->attach_soc(nullptr);
     }
+  }
+  if (hqd_ != nullptr) {
+    hqd_->attach_soc(nullptr, nullptr);
   }
   if (mes_ != nullptr) {
     if (!mes_->detach_engine()) {
@@ -524,17 +528,22 @@ void GpuPciDevice::build_block_models() {
         interrupts != nullptr) {
       interrupts_ = interrupts;
     }
+    if (auto *hqd = dynamic_cast<HqdBlockModel *>(model.get())) {
+      hqd->attach_soc(soc_, this);
+      hqd_ = hqd;
+    }
     if (auto *mes = dynamic_cast<MesBlockModel *>(model.get()); mes != nullptr) {
-      if (soc_ != nullptr &&
-          !mes->attach_engine(soc_->mes_engine(), sdma_queue_binding_factory_,
-                              interrupt_subscription_.sink(),
-                              [fault_sink = interrupt_subscription_.sink()] {
-                                return amdgpu::InterruptSubscription(
-                                    {}, [fault_sink](uint32_t process_id, uint64_t address,
-                                                     amdgpu::VmAccessKind access) {
-                                      fault_sink.report_vm_fault(process_id, address, access);
-                                    });
-                              })) {
+      auto *engine = soc_ ? soc_->mes_engine() : nullptr;
+      if (soc_ &&
+          (!engine ||
+           !mes->attach_engine(*engine, sdma_queue_binding_factory_, interrupt_subscription_.sink(),
+                               [fault_sink = interrupt_subscription_.sink()] {
+                                 return amdgpu::InterruptSubscription(
+                                     {}, [fault_sink](uint32_t process_id, uint64_t address,
+                                                      amdgpu::VmAccessKind access) {
+                                       fault_sink.report_vm_fault(process_id, address, access);
+                                     });
+                               }))) {
         util::Logger::warn(std::format("{}: cannot attach the MES core engine", name()));
         models_complete_ = false;
       }
@@ -558,8 +567,12 @@ void GpuPciDevice::build_block_models() {
     models_.emplace_back(std::move(model), binding.required);
   }
 
-  if (block_profile_->gc.make_queue && !mes_) {
-    models_complete_ = false;
+  if (hqd_) {
+    for (const OwnedBlockModel &owned : models_) {
+      if (auto *hub = dynamic_cast<MemoryHubBlockModel *>(owned.model_.get())) {
+        hqd_->attach_hub(*hub);
+      }
+    }
   }
 
   // GC and SDMA can share segment bases. Their absolute register claims
@@ -579,7 +592,8 @@ bool GpuPciDevice::teardown_frontend_queues() {
   if (sdma_ != nullptr) {
     sdma_->teardown_queues();
   }
-  return mes_complete;
+  const bool direct_complete = !hqd_ || hqd_->teardown_queues();
+  return mes_complete && direct_complete;
 }
 
 GpuPciDevice::SdmaPciEffectResult
@@ -1212,15 +1226,19 @@ void GpuPciDevice::dma_unmap(const simdojo::DmaRegion & /*region*/) {}
 void GpuPciDevice::enqueue_doorbell_notification(uint64_t byte_offset, uint64_t value,
                                                  std::size_t width) {
   const std::shared_ptr<simdojo::PciTransportSession> session = transport_session();
+  // A delayed notification must never target a later occupant of the
+  // same hardware slot. The registry checks this handle at submission.
+  const auto direct_queue = hqd_ ? hqd_->doorbell_queue(byte_offset) : amdgpu::QueueHandle{};
   bool wake = false;
   {
     const std::lock_guard lock(doorbell_inbox_mutex_);
     if (!doorbell_admission_open_) {
       return;
     }
-    doorbell_inbox_.emplace_back(
-        session, session != nullptr ? session->generation() : 0, doorbell_reset_epoch_,
-        sdma_ ? sdma_->ring_generations() : std::array<uint64_t, 2>{}, byte_offset, value, width);
+    doorbell_inbox_.emplace_back(session, session != nullptr ? session->generation() : 0,
+                                 doorbell_reset_epoch_,
+                                 sdma_ ? sdma_->ring_generations() : std::array<uint64_t, 2>{},
+                                 direct_queue, byte_offset, value, width);
     if (engine() != nullptr && !doorbell_wake_pending_) {
       doorbell_wake_pending_ = true;
       wake = true;
@@ -1276,6 +1294,9 @@ void GpuPciDevice::finish_frontend_operation() {
 
 DoorbellDisposition GpuPciDevice::submit_doorbell(const DoorbellNotification &notification,
                                                   IpBlockModel &model) {
+  if (&model == hqd_) {
+    return hqd_->submit(notification.direct_queue_, notification.value_, notification.width_);
+  }
   if (&model == sdma_) {
     const std::lock_guard command_lock(register_command_mutex_);
     return sdma_->submit_doorbell(notification.byte_offset_, notification.value_,
@@ -1288,7 +1309,8 @@ DoorbellDisposition GpuPciDevice::submit_doorbell(const DoorbellNotification &no
 bool GpuPciDevice::same_doorbell_retry_target(const DoorbellRetry &retry,
                                               const DoorbellNotification &notification,
                                               const IpBlockModel *model) const {
-  return (model != sdma_ ||
+  return (model != hqd_ || retry.notification_.direct_queue_ == notification.direct_queue_) &&
+         (model != sdma_ ||
           retry.notification_.sdma_generations_ == notification.sdma_generations_) &&
          retry.model_ == model && retry.notification_.generation_ == notification.generation_ &&
          retry.notification_.reset_epoch_ == notification.reset_epoch_ &&
@@ -1641,6 +1663,16 @@ bool GpuPciDevice::store_register(uint64_t byte_offset, uint32_t value,
     for (const OwnedBlockModel &owned : models_) {
       owned.model_->observe_register_write(byte_offset, *this);
     }
+    if (hqd_) {
+      if (auto change = hqd_->observe_queue_write(byte_offset)) {
+        const std::lock_guard lock(doorbell_inbox_mutex_);
+        completion = [this, epoch = doorbell_reset_epoch_, change = std::move(change)] {
+          if (auto frontend = acquire_frontend_operation(epoch)) {
+            change();
+          }
+        };
+      }
+    }
     if (sdma_ != nullptr) {
       const auto disabled = sdma_->observe_ring_control(byte_offset);
       if (disabled) {
@@ -1748,6 +1780,9 @@ util::Result GpuPciDevice::reset_asic_state(util::DiagnosticEmitter diag, IpBloc
 
 util::Result GpuPciDevice::reset(simdojo::ResetKind kind, util::DiagnosticEmitter diag) {
   const std::lock_guard reset_lock(doorbell_reset_mutex_);
+  if (!usable_) {
+    return diag.emit() << "cannot reset an unusable PCI GPU";
+  }
   const StatisticsReset::Kind statistics_kind =
       kind == simdojo::ResetKind::FunctionLevel    ? StatisticsReset::Kind::FunctionLevel
       : kind == simdojo::ResetKind::LostConnection ? StatisticsReset::Kind::LostConnection
