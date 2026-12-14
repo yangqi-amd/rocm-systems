@@ -359,7 +359,7 @@ TEST(rocrtstFunc, Signal_Busy_Wait_Default_Keeps_Spinning) {
   RunCustomTestEpilog(&syp);
 }
 
-/* Temporary: Disable CU Masking until it is fixed */
+/* Disabled: GFX11+ HW_ID register layout for CU identification is uncertain */
 TEST(rocrtstFunc, DISABLED_CU_Masking) {
   CU_Masking sd;
   RunGenericTest(&sd);
@@ -385,42 +385,42 @@ TEST(rocrtstFunc, IPC_RepeatedHandle) {
   RunGenericTest(&test);
 }
 
-TEST(rocrtstFunc, DISABLED_Signal_Kernel_Set) {
+TEST(rocrtstFunc, Signal_Kernel_Set) {
     SignalKernelTest sk(SET);
     if (!RunCustomTestProlog(&sk)) return;
     sk.TestSignalKernelSet();
     RunCustomTestEpilog(&sk);
 }
 
-TEST(rocrtstFunc, DISABLED_Signal_Kernel_Multi_Set) {
+TEST(rocrtstFunc, Signal_Kernel_Multi_Set) {
     SignalKernelTest sk(MULTISET);
     if (!RunCustomTestProlog(&sk)) return;
     sk.TestSignalKernelMultiSet();
     RunCustomTestEpilog(&sk);
 }
 
-TEST(rocrtstFunc, DISABLED_Signal_Kernel_Wait) {
+TEST(rocrtstFunc, Signal_Kernel_Wait) {
     SignalKernelTest sw(WAIT);
     if (!RunCustomTestProlog(&sw)) return;
     sw.TestSignalKernelWait();
     RunCustomTestEpilog(&sw);
 }
 
-TEST(rocrtstFunc, DISABLED_Signal_Kernel_Multi_Wait) {
+TEST(rocrtstFunc, Signal_Kernel_Multi_Wait) {
     SignalKernelTest sw(MULTIWAIT);
     if (!RunCustomTestProlog(&sw)) return;
     sw.TestSignalKernelMultiWait();
     RunCustomTestEpilog(&sw);
 }
 
-TEST(rocrtstFunc, DISABLED_Aql_Barrier_Bit_Set) {
+TEST(rocrtstFunc, Aql_Barrier_Bit_Set) {
     AqlBarrierBitTest ab(true, false);
     if (!RunCustomTestProlog(&ab)) return;
     ab.BarrierBitSet();
     RunCustomTestEpilog(&ab);
 }
 
-TEST(rocrtstFunc, DISABLED_Aql_Barrier_Bit_Not_Set) {
+TEST(rocrtstFunc, Aql_Barrier_Bit_Not_Set) {
     AqlBarrierBitTest ab(false, true);
     if (!RunCustomTestProlog(&ab)) return;
     ab.BarrierBitNotSet();
@@ -850,7 +850,7 @@ TEST(rocrtstFunc, Device_Mem_No_Host_Access_Enabled_Test) {
     RunCustomTestEpilog(&dm);
 }
 
-TEST(rocrtstFunc, DISABLED_DebugBasicTests) {
+TEST(rocrtstFunc, DebugBasicTests) {
     DebugBasicTest mt;
     if (!RunCustomTestProlog(&mt)) return;
     mt.VectorAddDebugTrapTest();
@@ -894,6 +894,13 @@ TEST(rocrtstFunc, DISABLED_TrapHandler_Debugger) {
 
 // DISABLED: Memory fault triggers trap but causes queue state corruption
 // during cleanup in Debug builds. Needs runtime fixes for clean error recovery.
+// DISABLED: On GFX10 (gfx1036), memory violations cause the GPU to read
+// garbage as instructions, triggering "Illegal opcode in command stream"
+// at the driver level (gfx_v10_0_bad_op_irq). The driver does a GPU reset
+// and SIGKILLs the process before any HSA runtime handler can run.
+// On MI300+ (GFX9/GFX12) with retry-fault support, VM faults are caught
+// cleanly by KFD and routed to the runtime's ExceptionHandler/VMFaultHandler.
+// This test should be re-tested on dGPUs with proper VM fault handling.
 TEST(rocrtstFunc, DISABLED_TrapHandler_MemoryViolation) {
     TrapHandlerTest th;
     if (!RunCustomTestProlog(&th)) return;
@@ -921,6 +928,7 @@ TEST(rocrtstFunc, DISABLED_TrapHandler_MathException) {
 
 // DISABLED: Wild pointer access triggers trap but causes queue state corruption
 // during cleanup in Debug builds. Needs runtime fixes for clean error recovery.
+// DISABLED: Same driver-level GPU reset as TrapHandler_MemoryViolation.
 TEST(rocrtstFunc, DISABLED_TrapHandler_ApertureViolation) {
     TrapHandlerTest th;
     if (!RunCustomTestProlog(&th)) return;
@@ -1273,7 +1281,7 @@ TEST(rocrtstNeg, Queue_Validation_InvalidPacket) {
     RunCustomTestEpilog(&qv);
 }
 
-TEST(rocrtstNeg, DISABLED_Queue_Validation_InvalidWorkGroupSize) {
+TEST(rocrtstNeg, Queue_Validation_InvalidWorkGroupSize) {
     QueueValidation qv(false, false, false, false, true);
     if (!RunCustomTestProlog(&qv)) return;
     qv.QueueValidationForInvalidWorkGroupSize();
@@ -1373,6 +1381,7 @@ TEST(rocrtstPerf, ENQUEUE_LATENCY) {
   RunGenericTest(&multiPacketequeue);
 }
 
+// DISABLED: Requires NUMA hardware, libnuma, and ENABLE_COPY_NUMA compile flag.
 #if ENABLE_COPY_NUMA
 TEST(rocrtstPerf, DISABLED_Memory_Async_Copy_NUMA) {
   MemoryAsyncCopyNUMA numa;
