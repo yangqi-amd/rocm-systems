@@ -76,10 +76,6 @@ constexpr uint8_t kGraphicsInterruptClient = 0x14;
 constexpr uint8_t kCpEndOfPipeSource = 181;
 constexpr uint8_t kUtcl2InterruptClient = 0x1b;
 constexpr uint8_t kUtcl2VmFaultSource = 0;
-constexpr uint8_t kFirstComputeVmid = 1;
-// The selected GFX12.1 guest reserves lower VMIDs and admits KFD faults from 3.
-constexpr uint8_t kFirstGfx121KfdVmid = 3;
-constexpr uint8_t kFirstXccInterruptNode = 2;
 
 } // namespace
 
@@ -89,6 +85,14 @@ GpuPciDevice::GpuPciDevice(std::string name, const GpuPciDeviceSpec &spec, BarAc
       blocks_(spec_.discovery),
       block_profile_(pci_block_profile(blocks_.find(IpHardwareId::Gc, kModelledInstance))),
       registers_(this->name(), 0) {
+  hqd_retry_event_.set_handler([this](simdojo::Tick now, simdojo::Message *) {
+    hqd_retry_scheduled_.store(false);
+    const auto frontend = acquire_frontend_operation();
+    if (frontend && hqd_ && hqd_->retry_dequeues() && now != simdojo::kMaxTick &&
+        !hqd_retry_scheduled_.exchange(true)) {
+      schedule_event(&hqd_retry_event_, add_ticks_saturated(now, kMaximumDoorbellRetryBackoff));
+    }
+  });
   doorbell_event_.set_handler(
       [this](simdojo::Tick now, simdojo::Message *) { drain_doorbell_inbox(now); });
   doorbell_retry_event_.set_handler(
@@ -535,7 +539,11 @@ void GpuPciDevice::build_block_models() {
       at_hub_->attach(soc_ ? &soc_->gpu_vm() : nullptr, this, interrupt_subscription_.sink());
     }
     if (auto *hqd = dynamic_cast<HqdBlockModel *>(model.get())) {
-      hqd->attach_soc(soc_, this);
+      hqd->attach_soc(soc_, this, [this] {
+        if (engine() && !hqd_retry_scheduled_.exchange(true)) {
+          engine()->schedule_event_next_tick(&hqd_retry_event_);
+        }
+      });
       hqd_ = hqd;
     }
     if (auto *mes = dynamic_cast<MesBlockModel *>(model.get()); mes != nullptr) {
@@ -671,7 +679,21 @@ bool GpuPciDevice::enqueue_sdma_pci_effect(const std::shared_ptr<SdmaPciCallback
   return true;
 }
 
-bool GpuPciDevice::enqueue_interrupt(const InterruptEntry &entry, InterruptRequestKind kind) {
+bool GpuPciDevice::enqueue_interrupt(uint32_t process_id, InterruptEntry entry,
+                                     InterruptRequestKind kind) {
+  if (hqd_) {
+    const auto pasid = interrupts_ ? interrupts_->lookup_pasid(process_id, false) : std::nullopt;
+    if (!pasid) {
+      return false;
+    }
+    entry.pasid = *pasid;
+    entry.vmid = static_cast<uint8_t>(process_id);
+    entry.node_id = hqd_->interrupt_node();
+  } else if (mes_) {
+    mes_->set_interrupt_identity(entry, process_id, kind == InterruptRequestKind::VmFault);
+  } else {
+    return false;
+  }
   const std::shared_ptr<simdojo::PciTransportSession> session = transport_session();
   if (session == nullptr) {
     return false;
@@ -705,40 +727,35 @@ bool GpuPciDevice::enqueue_interrupt(const InterruptEntry &entry, InterruptReque
 void GpuPciDevice::enqueue_cp_interrupt(uint32_t process_id, uint32_t event_id) {
   if (process_id == 0 || process_id > std::numeric_limits<uint16_t>::max()) {
     util::Logger::warn(
-        std::format("{}: cannot deliver a CP interrupt for PASID {}", name(), process_id));
+        std::format("{}: cannot deliver a CP interrupt for process {}", name(), process_id));
     return;
   }
-  (void)enqueue_interrupt({.client_id = kGraphicsInterruptClient,
-                           .source_id = kCpEndOfPipeSource,
-                           .vmid = kFirstComputeVmid,
-                           .pasid = static_cast<uint16_t>(process_id),
-                           .node_id = kFirstXccInterruptNode,
-                           .data = {event_id}},
-                          InterruptRequestKind::Completion);
+  (void)enqueue_interrupt(
+      process_id,
+      {.client_id = kGraphicsInterruptClient, .source_id = kCpEndOfPipeSource, .data = {event_id}},
+      InterruptRequestKind::Completion);
 }
 
 void GpuPciDevice::enqueue_vm_fault_interrupt(uint32_t process_id, uint64_t address,
                                               amdgpu::VmAccessKind access) {
   if (process_id == 0 || process_id > std::numeric_limits<uint16_t>::max()) {
     util::Logger::warn(
-        std::format("{}: cannot deliver a VM fault for PASID {}", name(), process_id));
+        std::format("{}: cannot deliver a VM fault for process {}", name(), process_id));
     return;
   }
-  // GFX12.1 KFD accepts the UTCL2 no-retry fault source for a compute VMID.
+  // Both GC 9.5 and GC 12.1 deliver a compute fault through UTCL2.
   // The VM access result does not distinguish a missing page from a permission
   // failure, so leave the ring's fault-reason bits clear rather than claiming
   // either cause. KFD still signals a device-memory-violation event.
   (void)access;
-  const bool queued = enqueue_interrupt({.client_id = kUtcl2InterruptClient,
+  const bool queued = enqueue_interrupt(process_id,
+                                        {.client_id = kUtcl2InterruptClient,
                                          .source_id = kUtcl2VmFaultSource,
-                                         .vmid = kFirstGfx121KfdVmid,
-                                         .pasid = static_cast<uint16_t>(process_id),
-                                         .node_id = kFirstXccInterruptNode,
                                          .data = {static_cast<uint32_t>(address >> 12),
                                                   static_cast<uint32_t>((address >> 44) & 0xf)}},
                                         InterruptRequestKind::VmFault);
   util::Logger::cp([&](auto &os) {
-    os << std::format("{}: VM_FAULT_INTERRUPT queued={} pasid={} va={:#x}", name(), queued,
+    os << std::format("{}: VM_FAULT_INTERRUPT queued={} process={} va={:#x}", name(), queued,
                       process_id, address);
   });
 }
@@ -1291,9 +1308,9 @@ GpuPciDevice::FrontendOperationLease::operator=(FrontendOperationLease &&other) 
 }
 
 GpuPciDevice::FrontendOperationLease
-GpuPciDevice::acquire_frontend_operation(uint64_t reset_epoch) {
+GpuPciDevice::acquire_frontend_operation(std::optional<uint64_t> reset_epoch) {
   const std::lock_guard lock(doorbell_inbox_mutex_);
-  if (!doorbell_admission_open_ || reset_epoch != doorbell_reset_epoch_) {
+  if (!doorbell_admission_open_ || (reset_epoch && *reset_epoch != doorbell_reset_epoch_)) {
     return {};
   }
   ++active_frontend_operations_;
@@ -1519,6 +1536,12 @@ void GpuPciDevice::drain_doorbell_inbox_for_test() {
 
   // Shutdown may begin once the admitted doorbell observer returns. Keep the
   // frontend attached while this test-only owner drain inspects SDMA state.
+  {
+    const auto frontend = acquire_frontend_operation();
+    if (frontend && hqd_) {
+      (void)hqd_->retry_dequeues();
+    }
+  }
   const std::lock_guard reset_lock(doorbell_reset_mutex_);
   if (soc_ == nullptr || soc_->sdma_queue_scheduler().active_queues() == 0) {
     return;

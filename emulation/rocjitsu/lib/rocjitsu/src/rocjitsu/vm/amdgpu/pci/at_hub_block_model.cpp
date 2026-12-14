@@ -117,8 +117,8 @@ bool AtHubBlockModel::publish_locked(uint32_t vmid) {
   if (!handle) {
     handle = vm_->register_unrouted_gfx_address_space(
         vmid, context.root, std::move(physical),
-        [sink = sink_, pasid](uint64_t address, amdgpu::VmAccessKind access) {
-          sink.report_vm_fault(pasid, address, access);
+        [sink = sink_, vmid](uint64_t address, amdgpu::VmAccessKind access) {
+          sink.report_vm_fault(vmid, address, access);
         });
     if (!handle) {
       return false;
@@ -147,6 +147,18 @@ bool AtHubBlockModel::invalidate_pasid(uint16_t pasid) {
     }
   }
   return true;
+}
+
+AtHubBlockModel::Binding AtHubBlockModel::bind_queue(uint32_t vmid) {
+  std::lock_guard lock(mutex_);
+  if (!vmid || vmid >= contexts_.size()) {
+    return {};
+  }
+  const auto &binding = contexts_[vmid].binding;
+  if (!binding.address_space && !publish_locked(vmid)) {
+    return {};
+  }
+  return binding;
 }
 
 bool AtHubBlockModel::teardown() {

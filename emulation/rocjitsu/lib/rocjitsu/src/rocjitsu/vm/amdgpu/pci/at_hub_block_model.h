@@ -33,11 +33,14 @@ public:
   [[nodiscard]] std::function<void()> begin_register_write(uint64_t byte_offset, uint32_t,
                                                            PciMemoryAccess &memory) override;
 
-  /// @brief A GFXHUB root becomes visible at the next matching invalidation.
+  /// @brief Stage the GFXHUB root for first use or a matching invalidation.
   void stage_root(uint32_t vmid, uint64_t root);
   [[nodiscard]] bool invalidate_vmid(uint32_t vmid);
   [[nodiscard]] bool invalidate_pasid(uint16_t pasid);
-  [[nodiscard]] Binding binding(uint32_t vmid) const;
+  /// @brief A first queue can activate before the first PASID flush. No
+  /// translations are cached until then. Later root changes require a flush.
+  [[nodiscard]] Binding bind_queue(uint32_t vmid);
+  [[nodiscard]] amdgpu::InterruptSink interrupt_sink() const { return sink_; }
   /// @brief Called after all queues have drained, before reset or detach.
   [[nodiscard]] bool teardown();
 

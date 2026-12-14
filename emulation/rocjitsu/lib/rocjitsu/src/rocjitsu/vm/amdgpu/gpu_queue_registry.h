@@ -181,6 +181,7 @@ struct QueueDoorbellBinding {
   void *host_base = nullptr;
   uint64_t address = 0;
   uint64_t last_value = 0;
+  bool poll_producer = false; ///< Sample the queue producer once on restore.
 };
 
 /// @brief Guest-visible metadata contract carried by a queue descriptor.

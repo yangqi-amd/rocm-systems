@@ -443,13 +443,15 @@ private:
   [[nodiscard]] bool same_doorbell_retry_target(const DoorbellRetry &retry,
                                                 const DoorbellNotification &notification,
                                                 const IpBlockModel *model) const;
-  [[nodiscard]] FrontendOperationLease acquire_frontend_operation(uint64_t reset_epoch);
+  [[nodiscard]] FrontendOperationLease
+  acquire_frontend_operation(std::optional<uint64_t> reset_epoch = std::nullopt);
   void finish_frontend_operation();
   void close_doorbell_admission_for_reset();
   void reopen_doorbell_admission_after_reset();
   [[nodiscard]] bool enqueue_sdma_pci_effect(const std::shared_ptr<SdmaPciCallbackState> &state,
                                              const SdmaPciEffect &effect);
-  [[nodiscard]] bool enqueue_interrupt(const InterruptEntry &entry, InterruptRequestKind kind);
+  [[nodiscard]] bool enqueue_interrupt(uint32_t process_id, InterruptEntry entry,
+                                       InterruptRequestKind kind);
   void enqueue_cp_interrupt(uint32_t process_id, uint32_t event_id);
   void enqueue_vm_fault_interrupt(uint32_t process_id, uint64_t address,
                                   amdgpu::VmAccessKind access);
@@ -604,6 +606,8 @@ private:
   bool doorbell_admission_open_ = true;
   uint64_t doorbell_reset_epoch_ = 1;
   uint64_t active_frontend_operations_ = 0;
+  simdojo::Event hqd_retry_event_{this, simdojo::EventType::TIMER_CALLBACK};
+  std::atomic<bool> hqd_retry_scheduled_{false};
   simdojo::Event doorbell_event_{this, simdojo::EventType::TIMER_CALLBACK};
   simdojo::Event doorbell_retry_event_{this, simdojo::EventType::TIMER_CALLBACK};
   static constexpr simdojo::Tick kMaximumDoorbellRetryBackoff = 4096;

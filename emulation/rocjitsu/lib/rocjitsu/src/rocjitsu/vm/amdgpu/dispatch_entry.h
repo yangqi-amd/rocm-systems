@@ -78,6 +78,7 @@ struct ComputeQueueConfig {
   void *doorbell_base = nullptr;
   uint64_t doorbell_va = 0;
   uint64_t last_doorbell = 0;
+  bool poll_producer = false;
   QueueDoorbellMode doorbell_mode = QueueDoorbellMode::Explicit;
   bool uses_kfd_queue_abi = false;
   uint64_t queue_desc_va = 0;

@@ -33,7 +33,8 @@ public:
   HqdBlockModel(IpRegisterWindow registers, const HqdRegisterLayout &layout);
   [[nodiscard]] std::vector<RegisterClaim> claims() const override;
   bool reset() override;
-  void attach_soc(SoC *soc, PciMemoryAccess *memory) {
+  void attach_soc(SoC *soc, PciMemoryAccess *memory, std::function<void()> wake = {}) {
+    wake_owner_ = std::move(wake);
     soc_ = soc;
     memory_ = memory;
   }
@@ -51,6 +52,8 @@ public:
                                            std::size_t width);
   /// @brief Called only after frontend admission and its completions drain.
   [[nodiscard]] bool teardown_queues();
+  /// Retry drains that retained a live queue for outstanding CP publications.
+  [[nodiscard]] bool retry_dequeues();
 
 private:
   const HqdRegisterLayout &layout_;
@@ -60,19 +63,25 @@ private:
     uint32_t vmid;
     uint32_t control;
     bool aql;
+    bool poll_producer;
   };
 
   struct Slot {
     uint64_t revision = 0;
     bool enabled = false;
+    bool poll_producer = false;
+    bool drain_pending = false;
     amdgpu::QueueHandle handle{};
     std::optional<uint32_t> doorbell;
   };
 
   void select(uint32_t selector);
-  void update_binding(uint32_t slot, uint64_t revision, Configuration state);
+  [[nodiscard]] bool update_binding(uint32_t slot, uint64_t revision, Configuration state,
+                                    amdgpu::QueueCloseMode mode);
   [[nodiscard]] amdgpu::QueueHandle bind(uint32_t slot, const Configuration &state);
-  [[nodiscard]] bool close(amdgpu::QueueHandle handle);
+  [[nodiscard]] amdgpu::QueueCloseStatus close(amdgpu::QueueHandle handle,
+                                               amdgpu::QueueCloseMode mode);
+  std::function<void()> wake_owner_;
 
   bool invalidate_tlbs(uint16_t pasid) override;
   bool write_register(uint32_t dword, uint32_t value) override;

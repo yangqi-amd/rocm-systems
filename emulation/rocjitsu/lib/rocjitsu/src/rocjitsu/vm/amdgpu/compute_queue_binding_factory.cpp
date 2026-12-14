@@ -154,6 +154,7 @@ public:
         .doorbell_base = request.doorbell.host_base,
         .doorbell_va = request.doorbell.address,
         .last_doorbell = request.doorbell.last_value,
+        .poll_producer = request.doorbell.poll_producer,
         .doorbell_mode = request.doorbell.mode,
         .uses_kfd_queue_abi = request.abi == QueueAbi::KfdAql,
         .queue_desc_va = request.queue_descriptor_address,

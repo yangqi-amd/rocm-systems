@@ -200,21 +200,28 @@ QueueSubmissionStatus CommandProcessor::notify_pm4_queue_doorbell(uint64_t id, u
       queue->submission_queue) {
     return QueueSubmissionStatus::Faulted;
   }
-  const uint64_t reference = queue->last_doorbell == ~uint64_t(0)
-                                 ? queue->read_pointer_journal.cursor()
-                                 : queue->last_doorbell;
-  const auto normalized = normalize_pm4_producer_cursor(producer, reference, queue->ring_size / 4);
-  if (!normalized) {
-    // CU cleanup belongs to the event thread, even for a rejected notification.
-    queue->command_fault_pending = true;
-    if (engine()) {
-      engine()->schedule_event_now(doorbell_event());
-    } else {
-      fail_pm4_queue(*queue, queue->dispatches);
+  if (queue->poll_producer) {
+    // Restore reads the guest consumer on the CP owner. Keep a doorbell that
+    // races that read in its original units until the cursor epoch is known.
+    queue->last_doorbell = producer;
+  } else {
+    const uint64_t reference = queue->last_doorbell == ~uint64_t(0)
+                                   ? queue->read_pointer_journal.cursor()
+                                   : queue->last_doorbell;
+    const auto normalized =
+        normalize_pm4_producer_cursor(producer, reference, queue->ring_size / 4);
+    if (!normalized) {
+      // CU cleanup belongs to the event thread, even for a rejected notification.
+      queue->command_fault_pending = true;
+      if (engine()) {
+        engine()->schedule_event_now(doorbell_event());
+      } else {
+        fail_pm4_queue(*queue, queue->dispatches);
+      }
+      return QueueSubmissionStatus::Faulted;
     }
-    return QueueSubmissionStatus::Faulted;
+    queue->last_doorbell = *normalized;
   }
-  queue->last_doorbell = *normalized;
   if (engine()) {
     // Validate synchronously; packet effects remain on the CP event context.
     engine()->schedule_event_now(doorbell_event());
@@ -283,10 +290,10 @@ bool CommandProcessor::has_pending_statistics_work(std::optional<uint32_t> proce
     if ((process_id && queue.process_id != *process_id) ||
         (queue_id && queue.queue_id != *queue_id))
       return false;
-    if (queue.has_pending_commands() || queue.faulted || queue.command_fault_pending ||
-        queue.publication_faulted || queue.publication_retry_pending ||
-        queue.idle_publication.active() || queue.scratch_request.active() ||
-        queue.scratch_reclaim.active())
+    if (queue.poll_producer || queue.has_pending_commands() || queue.faulted ||
+        queue.command_fault_pending || queue.publication_faulted ||
+        queue.publication_retry_pending || queue.idle_publication.active() ||
+        queue.scratch_request.active() || queue.scratch_reclaim.active())
       return true;
     if (queue.fanout_replica || queue.submission_queue)
       return false;
@@ -1508,6 +1515,7 @@ uint64_t CommandProcessor::register_queue(ComputeQueueConfig config, bool fanout
   // Replicas receive dispatch shards but must never read the ring or poll it.
   const bool start_poll =
       queue.doorbell_mode == QueueDoorbellMode::HostPolled && !queue.fanout_replica;
+  const bool poll_once = queue.poll_producer && !fanout_replica;
   // Publish only through internal storage and peer registration.
   // Foreign VM access above can still fail through its own boundary contract;
   // Standard-library failures inside the publication lambda must be fatal.
@@ -1650,6 +1658,9 @@ uint64_t CommandProcessor::register_queue(ComputeQueueConfig config, bool fanout
   if (start_poll) {
     ensure_doorbell_monitor();
   }
+  if (registration_id && poll_once && engine()) {
+    engine()->schedule_event_now(doorbell_event());
+  }
   return registration_id;
 }
 
@@ -1683,7 +1694,9 @@ void CommandProcessor::drain_doorbell_inbox() {
     const std::vector<ComputeQueueRecord>::iterator queue = std::ranges::find(
         compute_queues_, notification.registration_id, &ComputeQueueRecord::registration_id);
     if (queue != compute_queues_.end()) {
-      queue->last_doorbell = notification.value;
+      if (queue->last_doorbell == UINT64_MAX || notification.value > queue->last_doorbell) {
+        queue->last_doorbell = notification.value;
+      }
     }
   }
 }
@@ -3625,7 +3638,7 @@ void CommandProcessor::service_pm4_ring(ComputeQueueRecord &queue, simdojo::Tick
   if (!queue.commands.submissions.empty()) {
     return;
   }
-  if (queue.last_doorbell == ~uint64_t(0)) {
+  if (queue.last_doorbell == ~uint64_t(0) && !queue.poll_producer) {
     return;
   }
   if (!queue.command_access) {
@@ -3649,9 +3662,44 @@ void CommandProcessor::service_pm4_ring(ComputeQueueRecord &queue, simdojo::Tick
     arm_stall_recheck(now);
     return;
   }
-  const auto consumer = queue.read_pointer_journal.cursor();
-  const auto producer =
-      normalize_pm4_producer_cursor(queue.last_doorbell, consumer, queue.ring_size / 4);
+  auto consumer = queue.read_pointer_journal.cursor();
+  const uint64_t ring_dwords = queue.ring_size / sizeof(uint32_t);
+  if (outcome == VmAccessOutcome::Complete && queue.poll_producer) {
+    const auto polled = read_gpu_u64(*access, queue.write_ptr_va);
+    if (polled.outcome == VmAccessOutcome::Unavailable) {
+      queue.command_retry_pending = true;
+      arm_stall_recheck(now);
+      return;
+    }
+    if (polled.outcome != VmAccessOutcome::Complete) {
+      fail_pm4_queue(queue, queue.dispatches);
+      return;
+    }
+    // GFX9 KFD publishes a 64-bit WPTR and a ring-relative RPTR. The
+    // producer leaves one dword empty, so the latest matching RPTR at
+    // or before WPTR also identifies the consumer after a restore.
+    if (consumer < ring_dwords && polled.value >= ring_dwords) {
+      const uint64_t epoch = polled.value - polled.value % ring_dwords;
+      if (consumer > polled.value % ring_dwords) {
+        consumer += epoch - ring_dwords;
+      } else {
+        consumer += epoch;
+      }
+      queue.read_pointer_journal.reset(consumer);
+    }
+    const auto cursor = normalize_pm4_producer_cursor(polled.value, consumer, ring_dwords);
+    const auto notified =
+        queue.last_doorbell == UINT64_MAX
+            ? cursor
+            : normalize_pm4_producer_cursor(queue.last_doorbell, consumer, ring_dwords);
+    if (!cursor || !notified) {
+      fail_pm4_queue(queue, queue.dispatches);
+      return;
+    }
+    queue.last_doorbell = std::max(*cursor, *notified);
+    queue.poll_producer = false;
+  }
+  const auto producer = normalize_pm4_producer_cursor(queue.last_doorbell, consumer, ring_dwords);
   if (outcome != VmAccessOutcome::Complete || !producer) {
     fail_pm4_queue(queue, queue.dispatches);
     return;
@@ -5373,6 +5421,15 @@ void CommandProcessor::fetch_from_queue(ComputeQueueRecord &queue, simdojo::Tick
     }
   });
 
+  if (queue.poll_producer) {
+    // AQL publishes the next reservation in memory and rings the last packet.
+    if (write_idx > read_idx) {
+      const uint64_t last = write_idx - 1;
+      queue.last_doorbell =
+          queue.last_doorbell == UINT64_MAX ? last : std::max(queue.last_doorbell, last);
+    }
+    queue.poll_producer = false;
+  }
   static_assert(sizeof(hsa_kernel_dispatch_packet_t) == kAqlPacketBytes);
   const uint32_t num_slots = queue.ring_size / kAqlPacketBytes;
   // Reservations can advance beyond a full ring while its live headers remain

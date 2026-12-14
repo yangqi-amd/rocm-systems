@@ -11,6 +11,8 @@
 #include "util/log.h"
 
 #include <algorithm>
+#include <bit>
+#include <cstddef>
 #include <format>
 #include <utility>
 
@@ -51,7 +53,7 @@ std::span<uint32_t> HqdBlockModel::bank(uint32_t slot) {
 }
 
 std::vector<RegisterClaim> HqdBlockModel::claims() const {
-  return {{0, layout_.first, layout_.last - layout_.first + 1}};
+  return {{0, layout_.first, layout_.last - layout_.first + 1}, {0, layout_.producer_poll, 1}};
 }
 
 bool HqdBlockModel::reset() {
@@ -64,7 +66,7 @@ bool HqdBlockModel::reset() {
       return false;
     }
   }
-  return true;
+  return registers_.define(0, layout_.producer_poll, 0);
 }
 
 void HqdBlockModel::select(uint32_t selector) {
@@ -82,6 +84,20 @@ std::function<void()> HqdBlockModel::begin_register_write(uint64_t offset, uint3
     select(registers_.read(0, layout_.selector));
     return {};
   }
+  if (registers_.resolve(0, layout_.producer_poll) == offset) {
+    std::lock_guard lock(slots_mutex_);
+    uint32_t mask = registers_.read(0, layout_.producer_poll);
+    // KFD arms the slots before activating their newly programmed HQDs.
+    while (mask) {
+      const unsigned index = std::countr_zero(mask);
+      if (index < slots_.size()) {
+        slots_[index].poll_producer = true;
+      }
+      mask &= mask - 1;
+    }
+    (void)registers_.write(0, layout_.producer_poll, 0);
+    return {};
+  }
   const auto first = registers_.resolve(0, layout_.first);
   if (!first || offset < *first || offset - *first > (layout_.last - layout_.first) * 4) {
     return {};
@@ -94,7 +110,15 @@ std::function<void()> HqdBlockModel::begin_register_write(uint64_t offset, uint3
   Slot &slot = slots_[*selected_];
   const uint32_t value = registers_.read(0, reg);
   bank(*selected_)[reg - layout_.first] = value;
-  const bool dequeue = reg == layout_.dequeue && (value & 7u) != 0;
+  const uint32_t request = value & layout_.dequeue_mask;
+  const bool dequeue = reg == layout_.dequeue &&
+                       (request == layout_.drain_request || request == layout_.reset_request ||
+                        request == layout_.save_request);
+  if (slot.drain_pending && !dequeue && reg == layout_.active) {
+    bank(*selected_)[reg - layout_.first] = 1;
+    (void)registers_.write(0, layout_.active, 1);
+    return {};
+  }
   if (!dequeue && (reg != layout_.active || slot.enabled == ((value & 1u) != 0))) {
     return {};
   }
@@ -103,50 +127,76 @@ std::function<void()> HqdBlockModel::begin_register_write(uint64_t offset, uint3
   // the old queue and its writebacks have been retired.
   slot.enabled = !dequeue && (value & 1u) != 0;
   slot.doorbell.reset();
+  slot.drain_pending = !slot.enabled && slot.handle && request != layout_.reset_request;
+  if (!slot.enabled && slot.handle) {
+    bank(*selected_)[layout_.active - layout_.first] = 1;
+    (void)registers_.write(0, layout_.active, 1);
+  }
   const uint64_t revision = ++slot.revision;
   const auto values = bank(*selected_).subspan(layout_.active - layout_.first);
   const auto read = [&](uint32_t field) { return values[field]; };
   Configuration state{.ring = amdgpu::decode_compute_hqd(read),
                       .vmid = read(amdgpu::kHqdVmid),
                       .control = read(amdgpu::kHqdControl),
-                      .aql = (read(amdgpu::kHqdAqlControl) & 1u) != 0};
+                      .aql = (read(amdgpu::kHqdAqlControl) & 1u) != 0,
+                      .poll_producer = std::exchange(slot.poll_producer, false)};
   state.ring.active = state.ring.active && slot.enabled;
-  return [this, index = *selected_, revision, state] { update_binding(index, revision, state); };
+  // Finite dispatches drain to a publication boundary on SAVE. Only RESET
+  // can discard a live dispatch or an outstanding writeback.
+  const auto mode = dequeue && request == layout_.reset_request
+                        ? amdgpu::QueueCloseMode::ForceCancel
+                        : amdgpu::QueueCloseMode::Graceful;
+  return [this, index = *selected_, revision, state, mode] {
+    if (update_binding(index, revision, state, mode) && wake_owner_) {
+      wake_owner_();
+    }
+  };
 }
 
-bool HqdBlockModel::close(amdgpu::QueueHandle handle) {
+amdgpu::QueueCloseStatus HqdBlockModel::close(amdgpu::QueueHandle handle,
+                                              amdgpu::QueueCloseMode mode) {
   if (!handle) {
-    return true;
+    return amdgpu::QueueCloseStatus::Closed;
   }
-  const auto result =
-      soc_->queue_registry().unregister_queue(handle, amdgpu::QueueCloseMode::ForceCancel);
-  return result || !result.found;
+  const auto result = soc_->queue_registry().unregister_queue(handle, mode);
+  return result.found ? result.status : amdgpu::QueueCloseStatus::Closed;
 }
 
-void HqdBlockModel::update_binding(uint32_t index, uint64_t revision, Configuration state) {
+bool HqdBlockModel::update_binding(uint32_t index, uint64_t revision, Configuration state,
+                                   amdgpu::QueueCloseMode mode) {
   const std::lock_guard binding_lock(binding_mutex_);
   Slot &slot = slots_[index];
   amdgpu::QueueHandle old;
   {
     const std::lock_guard lock(slots_mutex_);
     if (slot.revision != revision) {
-      return;
+      return false;
     }
     old = slot.handle;
   }
   // A concurrent CP fetch can require the transport. Register and retire
   // with no lock needed by the BAR or by the CP held here.
-  if (!close(old)) {
+  const auto closed = close(old, mode);
+  if (closed == amdgpu::QueueCloseStatus::Busy) {
+    const std::lock_guard lock(slots_mutex_);
+    return slot.revision == revision && slot.drain_pending;
+  }
+  if (closed != amdgpu::QueueCloseStatus::Closed) {
+    const std::lock_guard lock(slots_mutex_);
+    if (slot.revision == revision) {
+      slot.drain_pending = false;
+    }
     util::Logger::warn(std::format("{}: could not release HQD {}", registers_.owner(), index));
-    return;
+    return false;
   }
   const auto handle = state.ring.active ? bind(index, state) : amdgpu::QueueHandle{};
   const std::lock_guard lock(slots_mutex_);
   // A later transition will release a superseded handle under binding_mutex_.
   slot.handle = handle;
   if (slot.revision != revision) {
-    return;
+    return false;
   }
+  slot.drain_pending = false;
   if (handle) {
     slot.doorbell = state.ring.doorbell_offset;
   } else {
@@ -156,6 +206,7 @@ void HqdBlockModel::update_binding(uint32_t index, uint64_t revision, Configurat
       (void)registers_.write(0, layout_.active, 0);
     }
   }
+  return false;
 }
 
 amdgpu::QueueHandle HqdBlockModel::bind(uint32_t slot, const Configuration &state) {
@@ -166,30 +217,57 @@ amdgpu::QueueHandle HqdBlockModel::bind(uint32_t slot, const Configuration &stat
     return {};
   }
 
-  if (state.vmid != 0) {
+  const auto vmid = state.vmid;
+  const bool aql = state.aql;
+  const uint32_t control = state.control;
+  const amdgpu::QueuePacketFormat format =
+      aql ? amdgpu::QueuePacketFormat::Aql : amdgpu::QueuePacketFormat::Pm4;
+  amdgpu::Pm4PacketCallbacks callbacks;
+  if (vmid == 0) {
+    if (aql || (control & layout_.kernel_queue_mask) != layout_.kernel_queue_mask) {
+      return {};
+    }
+    callbacks.kernel_interface = this;
+    callbacks.write_uconfig_register = [this](uint64_t dword, uint32_t value) {
+      return write_gc_scratch_register(registers_, dword, value)
+                 ? amdgpu::Pm4RegisterWriteStatus::Complete
+                 : amdgpu::Pm4RegisterWriteStatus::Rejected;
+    };
+  } else if (!at_hub_ || (control & layout_.privileged_queue_bit)) {
     return {};
   }
-  const amdgpu::QueuePacketFormat format = amdgpu::QueuePacketFormat::Pm4;
-  amdgpu::Pm4PacketCallbacks callbacks;
-  callbacks.kernel_interface = this;
-  callbacks.write_uconfig_register = [this](uint64_t dword, uint32_t value) {
-    return write_gc_scratch_register(registers_, dword, value)
-               ? amdgpu::Pm4RegisterWriteStatus::Complete
-               : amdgpu::Pm4RegisterWriteStatus::Rejected;
-  };
 
   std::optional<amdgpu::QueueRegistrationRequest> request =
       soc_->make_compute_request(slot, format, *layout, std::move(callbacks));
   if (!request) {
     return {};
   }
-  request->doorbell = {.offset = ring.doorbell_offset};
-  request->identity = {.address_space = soc_->gpu_vm().gart_address_space(),
+  request->doorbell = {.offset = ring.doorbell_offset,
+                       .last_value = UINT64_MAX,
+                       .poll_producer = state.poll_producer};
+  request->identity = {.address_space = {},
+                       .process_id = vmid,
+                       .process_identity_kind = amdgpu::ProcessIdentityKind::Vmid,
                        .queue_id = kQueueIdBase | slot};
+  if (vmid == 0) {
+    request->identity.address_space = soc_->gpu_vm().gart_address_space();
+  } else {
+    // Shader apertures and cache tags use the hardware VMID. IH supplies the PASID.
+    request->identity.address_space = at_hub_->bind_queue(vmid).address_space;
+    if (!request->identity.address_space) {
+      return {};
+    }
+    request->identity.interrupt_sink = at_hub_->interrupt_sink();
+  }
   const amdgpu::QueueHandle handle = soc_->queue_registry().register_queue(*request);
   if (!handle) {
-    util::Logger::warn(std::format("{}: rejected KIQ HQD {}", registers_.owner(), slot));
+    util::Logger::warn(std::format("{}: rejected HQD {} VMID {}", registers_.owner(), slot, vmid));
   }
+  util::Logger::vm([&](auto &os) {
+    os << std::format("{}: HQD {} VMID {} {} ring={:#x} rptr={:#x} wptr={:#x} doorbell={:#x}",
+                      registers_.owner(), slot, vmid, aql ? "AQL" : "PM4", ring.ring_base,
+                      ring.read_pointer_address, ring.write_pointer_address, ring.doorbell_offset);
+  });
   return handle;
 }
 
@@ -215,6 +293,22 @@ DoorbellDisposition HqdBlockModel::submit(amdgpu::QueueHandle queue, uint64_t va
   return amdgpu::doorbell_disposition(result.status);
 }
 
+bool HqdBlockModel::retry_dequeues() {
+  bool pending = false;
+  for (uint32_t index = 0; index < slots_.size(); ++index) {
+    uint64_t revision;
+    {
+      const std::lock_guard lock(slots_mutex_);
+      if (!slots_[index].drain_pending) {
+        continue;
+      }
+      revision = slots_[index].revision;
+    }
+    pending |= update_binding(index, revision, {}, amdgpu::QueueCloseMode::Graceful);
+  }
+  return pending;
+}
+
 bool HqdBlockModel::teardown_queues() {
   const std::lock_guard binding_lock(binding_mutex_);
   bool complete = true;
@@ -225,7 +319,7 @@ bool HqdBlockModel::teardown_queues() {
       slot.doorbell.reset();
       handle = slot.handle;
     }
-    if (close(handle)) {
+    if (close(handle, amdgpu::QueueCloseMode::ForceCancel) == amdgpu::QueueCloseStatus::Closed) {
       const std::lock_guard lock(slots_mutex_);
       slot.handle = {};
     } else {
