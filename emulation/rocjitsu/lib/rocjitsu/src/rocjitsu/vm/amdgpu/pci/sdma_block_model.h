@@ -9,6 +9,7 @@
 #include "rocjitsu/vm/amdgpu/gpu_queue_registry.h"
 #include "rocjitsu/vm/amdgpu/pci/ip_block_model.h"
 #include "rocjitsu/vm/amdgpu/pci/ip_discovery.h"
+#include "rocjitsu/vm/amdgpu/queue_registers.h"
 
 #include <array>
 #include <atomic>
@@ -21,6 +22,10 @@
 namespace rocjitsu {
 
 class SoC;
+class SdmaRegisterLayout;
+
+/// @brief Publish an SDMA consumer cursor to the register pair relative to RB_CNTL.
+void write_sdma_read_pointer(IpRegisterWindow &registers, uint32_t control, uint64_t cursor);
 
 namespace amdgpu {
 class SdmaQueueBindingFactory;
@@ -30,7 +35,9 @@ enum class QueueSubmissionStatus : uint8_t;
 /// @brief The SDMA status needed after the driver primes its synthetic ucode.
 class SdmaBlockModel final : public IpBlockModel {
 public:
-  [[nodiscard]] static std::unique_ptr<SdmaBlockModel> create(const IpBlock &block,
+  [[nodiscard]] static std::unique_ptr<SdmaBlockModel> create(const SdmaRegisterLayout &layout,
+                                                              const IpBlock &block,
+                                                              const IpDiscoverySpec &discovery,
                                                               IpRegisterWindow registers);
 
   [[nodiscard]] std::vector<RegisterClaim> claims() const override;
@@ -66,25 +73,21 @@ private:
   class Queue {
   public:
     uint64_t generation = 0;
-    uint64_t ring_base = 0;
-    uint64_t read_pointer_address = 0;
-    uint64_t ring_bytes = 0;
-    uint64_t read_pointer = 0;
-    uint64_t doorbell_offset = 0;
+    amdgpu::SdmaRing ring;
     uint32_t register_offset = 0;
     uint32_t process_id = 0;
     uint32_t engine = 0;
-    bool active = false;
     bool faulted = false;
     amdgpu::AddressSpaceHandle address_space;
     amdgpu::QueueHandle queue_handle;
     std::optional<uint64_t> initial_read_pointer = std::nullopt;
   };
 
-  explicit SdmaBlockModel(IpRegisterWindow registers);
+  SdmaBlockModel(IpRegisterWindow registers, const SdmaRegisterLayout &layout);
 
   [[nodiscard]] Queue configured_queue(uint32_t engine) const;
   [[nodiscard]] amdgpu::QueueSubmissionStatus process_queue(Queue &queue, uint64_t write_pointer);
+  const SdmaRegisterLayout &layout_;
   std::array<std::optional<Queue>, 2> register_queues_;
   // The VFIO register callback can run on a different thread from the doorbell owner.
   std::array<std::atomic<uint64_t>, 2> ring_generations_{};
