@@ -1171,7 +1171,6 @@ int64_t GpuPciDevice::access_registers(std::span<std::byte> buf, uint64_t offset
     trace_->record(kRegisterBar, offset, buf.size(), write, modelled);
   }
 
-  const std::lock_guard command_lock(register_command_mutex_);
   uint32_t written = 0;
   if (write) {
     std::memcpy(&written, buf.data(), sizeof(written));
@@ -1250,7 +1249,33 @@ int64_t GpuPciDevice::bar_access(int bar, std::span<std::byte> buf, uint64_t off
 
 int64_t GpuPciDevice::begin_bar_access(int bar, std::span<std::byte> buf, uint64_t offset,
                                        bool write, std::function<void()> &completion) {
-  if (!is_supported_width(buf.size())) {
+  return stage_bar_access(bar, buf, offset, write, completion, /*gpu_issuer=*/false);
+}
+
+simdojo::DmaAccessOutcome GpuPciDevice::begin_gpu_bar_access(int bar, std::span<std::byte> bytes,
+                                                             uint64_t offset, bool write,
+                                                             std::function<void()> &completion) {
+  using simdojo::DmaAccessOutcome;
+  if (bar == kVramBar) {
+    // A VM transfer can cover a whole cache line or wave, including an
+    // unaligned subspan of the memory aperture.
+    const bool serviced = write ? write_vram(offset, bytes) : read_vram(offset, bytes);
+    return serviced ? DmaAccessOutcome::Complete : DmaAccessOutcome::Faulted;
+  }
+  const int64_t serviced = stage_bar_access(bar, bytes, offset, write, completion,
+                                            /*gpu_issuer=*/true);
+  if (serviced == -EAGAIN) {
+    return DmaAccessOutcome::Unavailable;
+  }
+  return serviced == static_cast<int64_t>(bytes.size()) ? DmaAccessOutcome::Complete
+                                                        : DmaAccessOutcome::Faulted;
+}
+
+int64_t GpuPciDevice::stage_bar_access(int bar, std::span<std::byte> buf, uint64_t offset,
+                                       bool write, std::function<void()> &completion,
+                                       bool gpu_issuer) {
+  if (!is_supported_width(buf.size()) ||
+      (gpu_issuer && bar == kDoorbellBar && offset % buf.size() != 0)) {
     // Deliberately not traced. The trace answers "which registers does this
     // device still not model", and an unsupported width is a malformed access
     // rather than missing hardware: recording it as unmodelled would put an
@@ -1266,13 +1291,24 @@ int64_t GpuPciDevice::begin_bar_access(int bar, std::span<std::byte> buf, uint64
   if (write && (bar == kRegisterBar || bar == kDoorbellBar)) {
     staging = acquire_frontend_operation();
     if (!staging) {
-      return -1;
+      return gpu_issuer ? -EAGAIN : -1;
     }
   }
 
   switch (bar) {
-  case kRegisterBar:
+  case kRegisterBar: {
+    // A GPU issuer can hold a VM snapshot needed by the command owner.
+    // Retry before changing register state if that owner is already active.
+    std::unique_lock command_lock(register_command_mutex_, std::defer_lock);
+    if (gpu_issuer) {
+      if (!command_lock.try_lock()) {
+        return -EAGAIN;
+      }
+    } else {
+      command_lock.lock();
+    }
     return access_registers(buf, offset, write, completion);
+  }
   case kDoorbellBar: {
     int64_t result = 0;
     {
