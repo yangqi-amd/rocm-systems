@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 
+#include "rocjitsu/vm/amdgpu/gfx12/page_table.h"
 #include "scoped_temp.h"
 #include "vfio_host_test_client.h"
 
@@ -1446,8 +1447,9 @@ TEST(VfioTargetGrants, Gfx12GartPeerReadWriteUsesFabricWithStockPageTableWalks) 
   HostPciMemory host_memory(pair.requester_host());
   host_memory.local_[0x80] = std::byte{0x5a};
   auto physical = std::make_shared<rocjitsu::PciPhysicalMemoryAccess>(host_memory);
-  auto translator = std::make_shared<rocjitsu::amdgpu::Gfx12GartTranslator>(
-      physical, kPageTableIova | 3, kAperture, kAperture + 0x1fff);
+  auto translator = std::make_shared<rocjitsu::amdgpu::GfxGartTranslator>(
+      physical, kPageTableIova | 3, kAperture, kAperture + 0x1fff,
+      rocjitsu::amdgpu::kGc121PageTable);
   rocjitsu::amdgpu::GpuVm vm;
   const auto handle = vm.register_address_space(0, translator, physical);
   ASSERT_TRUE(handle);

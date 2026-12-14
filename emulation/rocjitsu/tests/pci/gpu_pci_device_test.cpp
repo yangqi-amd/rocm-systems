@@ -1812,6 +1812,32 @@ TEST_F(GpuDeviceGfx950, FlushesEmptyHubThenPublishesOnlyAnEnabledValidGart) {
   EXPECT_EQ(soc_.gpu_vm().lookup(gart)->translation_epoch, epoch + 1);
 }
 
+TEST_F(GpuDeviceGfx950, Sdma4RetiresBothKernelRingsWithHighAddressFirstWriteback) {
+  enable_gart();
+  for (uint32_t engine : {0u, 1u}) {
+    const auto reg = [engine](uint32_t offset) { return (0x1260 + engine * 0x600 + offset) * 4; };
+    const uint32_t doorbell = 0x800 + engine * 8;
+    const uint32_t payload = 0x1234abcd + engine;
+    write_register_at(reg(0x81), static_cast<uint32_t>(kRingGpu >> 8));
+    write_register_at(reg(0x82), static_cast<uint32_t>(kRingGpu >> 40));
+    write_register_at(reg(0x88), static_cast<uint32_t>(kReadPointerGpu >> 32));
+    write_register_at(reg(0x89), static_cast<uint32_t>(kReadPointerGpu));
+    write_register_at(reg(0x92), 0x10000000);
+    write_register_at(reg(0xab), doorbell);
+    write_register_at(reg(0x80), (10u << 1) | 1u);
+    store_qword(kReadPointerPhysical, 0);
+    store_dword(kRingPhysical, 2); // WRITE_LINEAR
+    store_qword(kRingPhysical + 4, kApiStatusGpu);
+    store_dword(kRingPhysical + 12, 0);
+    store_dword(kRingPhysical + 16, payload);
+    ring_doorbell(doorbell, 20);
+    ASSERT_TRUE(device_.synchronize_sdma_queue_for_test(engine));
+    EXPECT_EQ(transport_.dword_at(kReadPointerPhysical), 20u);
+    EXPECT_EQ(transport_.dword_at(kApiStatusPhysical), payload);
+    write_register_at(reg(0x80), 0);
+  }
+}
+
 TEST_F(GpuDeviceGfx950, UsesOss4RingAddressAndBusEncoding) {
   constexpr uint64_t base = (0x10a0 + 0x80) * 4;
   write_register_at(base + 4, 0x12345678);
