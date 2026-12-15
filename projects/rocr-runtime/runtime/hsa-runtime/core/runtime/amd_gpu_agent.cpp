@@ -1125,6 +1125,12 @@ void GpuAgent::InitDma() {
     return queue;
   };
 
+  // A dedicated queue for code-cache invalidation PM4s, so one never has to queue behind a
+  // copy's dependency-gated barrier on QueueUtility: a lazily-constructed kernel blit submits
+  // its invalidation during Initialize(), from inside an ordinary copy call, and must not be
+  // able to stall on another caller's still-pending dependency.
+  queues_[QueueCacheInvalidate].reset([queue_lambda]() { return queue_lambda(); });
+
   // Enable profiling on the internal blit copy queues right after creation to avoid
   // having to unmap and remap the queue for CP FW to re-read the queue properties when
   // profiling is later turned on. If profiling is disabled later on these queues, then
@@ -3748,10 +3754,11 @@ hsa_status_t GpuAgent::QueueCreate(size_t size, hsa_queue_type32_t queue_type, u
     }
   }
 
-  // Ensure utility queue has been created.
+  // Ensure the utility and cache-invalidation queues have been created.
   // Deferring longer risks exhausting queue count before ISA upload and invalidation capability is
   // ensured.
   queues_[QueueUtility].touch();
+  queues_[QueueCacheInvalidate].touch();
 
   bool dev_mem_queue_descriptor = (flags & HSA_AMD_QUEUE_CREATE_DEVICE_MEM_QUEUE_DESCRIPTOR) != 0;
 
@@ -4537,8 +4544,10 @@ void GpuAgent::InvalidateCodeCaches(void *ptr, size_t size) {
     cache_inv[3] = PM4_ACQUIRE_MEM_DW3_COHER_SIZE_HI(0xFF);
   }
 
-  // Submit the command to the utility queue and wait for it to complete.
-  queues_[QueueUtility]->ExecutePM4(cache_inv, cache_inv_size_dw * sizeof(uint32_t));
+  // Submit the command to the dedicated cache-invalidation queue and wait for it to complete.
+  // This queue never carries a blit's dependency-gated barrier, so this wait cannot be held
+  // open by an unrelated caller's pending dependency.
+  queues_[QueueCacheInvalidate]->ExecutePM4(cache_inv, cache_inv_size_dw * sizeof(uint32_t));
 }
 
 lazy_ptr<core::Blit>& GpuAgent::GetBlitObject(uint32_t engine_offset) {

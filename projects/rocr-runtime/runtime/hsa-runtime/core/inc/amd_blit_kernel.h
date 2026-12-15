@@ -446,8 +446,13 @@ class BlitKernel : public core::Blit {
   /// between the CAS and the caller's own bookkeeping would not guarantee.
   /// With @p num_kernarg != 0 it also claims those kernarg slots into @p claim, and the
   /// returned range is num_packet + claim->markers long, the markers first.
-  uint64_t AcquireWriteIndexUnreserved(uint32_t num_packet, std::unique_lock<std::mutex>* lock,
-                                       uint32_t num_kernarg = 0, KernargClaim* claim = nullptr);
+  /// Returns false, with @p lock not held and @p write_index unset, if the ring does not open
+  /// enough room within a bounded wait; the caller must fail the submission instead of waiting
+  /// for room that may never open (an already-queued dependency-gated barrier on this same ring
+  /// can hold that room closed indefinitely).
+  bool AcquireWriteIndexUnreserved(uint32_t num_packet, std::unique_lock<std::mutex>* lock,
+                                   uint64_t* write_index, uint32_t num_kernarg = 0,
+                                   KernargClaim* claim = nullptr);
 
   /// Update the queue doorbell register with ::write_index. This
   /// function also serializes concurrent doorbell update to ensure that the
