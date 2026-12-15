@@ -23,6 +23,7 @@
 #include "rocjitsu/kmd/linux/host_access_guard.h"
 #include "rocjitsu/kmd/linux/host_mapping_lock.h"
 #include "rocjitsu/kmd/linux/host_signal_wait.h"
+#include "rocjitsu/kmd/linux/host_word_wait.h"
 #include "rocjitsu/kmd/linux/libc_passthrough.h"
 #include "rocjitsu/kmd/linux/linux_kfd.h"
 #include "rocjitsu/kmd/linux/memory_backing.h"
@@ -73,7 +74,6 @@ RJ_DIAGNOSTIC_POP
 #include <fcntl.h>
 #include <format>
 #include <limits>
-#include <linux/futex.h>
 #include <linux/memfd.h>
 #include <linux/sync_file.h>
 #include <map>
@@ -151,29 +151,11 @@ constexpr int kLocalVmClosePending = INT_MAX;
 static_assert(std::atomic<bool>::is_always_lock_free,
               "fork child initialization requires a lock-free backend flag");
 
-static_assert(std::atomic<uint32_t>::is_always_lock_free,
-              "futex-backed state requires a lock-free uint32_t atomic");
-
 /// @brief Classify real GPU device identities without locks or context access.
 [[nodiscard]] bool is_real_gpu_device(const struct stat &info, dev_t host_kfd) {
   constexpr unsigned kDrmMajor = 226;
   return S_ISCHR(info.st_mode) &&
          (major(info.st_rdev) == kDrmMajor || (host_kfd != 0 && info.st_rdev == host_kfd));
-}
-
-/// @brief Sleep while @p word still equals @p expected, until @p deadline or a signal.
-long futex_wait_until(std::atomic<uint32_t> &word, uint32_t expected, const timespec *deadline) {
-  // Wine may call pthread_exit from a signal handler during this wait. Use the
-  // resolved pointer to avoid libc's noexcept declaration of syscall, which
-  // would terminate forced unwinding instead of releasing the waiter's state.
-  return rocjitsu::libc_passthrough().syscall(SYS_futex, &word, FUTEX_WAIT_BITSET_PRIVATE, expected,
-                                              deadline, nullptr, FUTEX_BITSET_MATCH_ANY);
-}
-
-/// @brief Wake every waiter sleeping on @p word.
-void futex_wake_all(std::atomic<uint32_t> &word) {
-  (void)syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, std::numeric_limits<int>::max(), nullptr,
-                nullptr, 0);
 }
 
 /// @brief Attempt to connect @p sock to the AF_UNIX socket at @p path.
@@ -1752,9 +1734,8 @@ public:
     uint32_t next_syncobj_handle = 1;
     std::unordered_map<uint32_t, std::shared_ptr<SyncobjEntry>> syncobj_entries;
     // Timeline activity on one DRM file must not wake waiters belonging to every
-    // other open DRM file in the process. Waiters sleep on this generation with
-    // futex(2), which preserves EINTR instead of transparently restarting after a
-    // signal as std::condition_variable does.
+    // other open DRM file in the process. Waiters monitor this generation
+    // with an interruptible host wait.
     std::atomic<uint32_t> syncobj_generation{0};
     bool imported_sync_fence = false; // Wait on the cross-file notification generation.
     uint32_t next_context_id = 1;
@@ -2266,10 +2247,10 @@ public:
           return -EINVAL;
         }
         lock.unlock();
-        const long rc = futex_wait_until(file->syncobj_generation, generation, &deadline);
-        const int wait_errno = errno;
+        const int wait_errno =
+            rocjitsu::HostWordWait::wait_until(file->syncobj_generation, generation, &deadline);
         lock.lock();
-        if (rc == 0 || wait_errno == EAGAIN) {
+        if (wait_errno == 0) {
           continue;
         }
         return wait_errno == ETIMEDOUT ? -ETIME : -wait_errno;
@@ -2422,7 +2403,7 @@ public:
   }
 
   /// @brief Wait for one or all requested points in a DRM-file namespace.
-  /// @details Waiters use a per-file generation futex. Producers update the
+  /// @details Waiters use a per-file generation. Producers update the
   /// points under fd_mutex_, increment the generation with release ordering, and
   /// wake all sleepers; waiters recheck state under the same mutex after waking.
   int wait_syncobj_timeline(DrmFileReservation &reservation, drm_syncobj_timeline_wait *wait,
@@ -2556,23 +2537,17 @@ public:
         lock.unlock();
         const timespec deadline{static_cast<time_t>(request.timeout_nsec / 1'000'000'000LL),
                                 static_cast<long>(request.timeout_nsec % 1'000'000'000LL)};
-        // This user-space model cannot recover which signal interrupted futex(2),
+        // This user-space model cannot recover which signal interrupted the wait,
         // so it cannot apply the kernel ioctl layer's SA_RESTART decision. Surface
         // EINTR consistently and let callers retry; the focused regression pins
         // that documented difference from the in-kernel DRM implementation.
-        const long rc = futex_wait_until(generation_word, generation, &deadline);
-        const int wait_errno = errno;
+        const int wait_errno =
+            rocjitsu::HostWordWait::wait_until(generation_word, generation, &deadline);
         lock.lock();
-        if (rc == 0 || wait_errno == EAGAIN) {
+        if (wait_errno == 0) {
           continue;
         }
-        if (wait_errno == ETIMEDOUT) {
-          return -ETIME;
-        }
-        if (wait_errno == EINTR) {
-          return -EINTR;
-        }
-        return -wait_errno;
+        return wait_errno == ETIMEDOUT ? -ETIME : -wait_errno;
       }
     }();
     release_wait(&cleanup);
@@ -2612,15 +2587,13 @@ public:
     return entry != file->syncobj_entries.end() ? entry->second : nullptr;
   }
 
-  /// @brief Advance the per-file generation and wake every futex waiter.
+  /// @brief Advance the per-file generation and wake its waiters.
   void notify_syncobj_waiters(const DrmFileToken &file) {
     if (!file) {
       return;
     }
     file->syncobj_generation.fetch_add(1, std::memory_order_release);
-    futex_wake_all(file->syncobj_generation);
     imported_syncobj_generation_.fetch_add(1, std::memory_order_release);
-    futex_wake_all(imported_syncobj_generation_);
     std::lock_guard lock(fd_mutex_);
     for (const auto &[fd, object] : sync_file_fds_) {
       object->refresh();
@@ -3306,11 +3279,11 @@ public:
       const timespec deadline{static_cast<time_t>(request.timeout / 1'000'000'000),
                               static_cast<long>(request.timeout % 1'000'000'000)};
       lock.unlock();
-      const long rc = futex_wait_until(file->syncobj_generation, generation,
-                                       request.timeout == UINT64_MAX ? nullptr : &deadline);
-      const int wait_errno = errno;
+      const int wait_errno =
+          rocjitsu::HostWordWait::wait_until(file->syncobj_generation, generation,
+                                             request.timeout == UINT64_MAX ? nullptr : &deadline);
       lock.lock();
-      if (rc == 0 || wait_errno == EAGAIN || wait_errno == ETIMEDOUT) {
+      if (wait_errno == 0 || wait_errno == ETIMEDOUT) {
         continue;
       }
       return -wait_errno;

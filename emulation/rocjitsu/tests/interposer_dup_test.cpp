@@ -6859,17 +6859,15 @@ TEST(InterposerSyncobjTest, TimelineWaitAllowsThreadExitFromSignal) {
     returned = true;
     pthread_cleanup_pop(0);
   });
-  // Wait for the actual futex sleep so a signal during setup cannot make this
-  // pass without exercising native thread exit through the interposer.
+  // Wait for the interruptible poll. A signal during setup cannot
+  // establish that native thread exit traversed the interposer.
   bool blocked = false;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (std::chrono::steady_clock::now() < deadline) {
     if (pid_t id = tid.load(std::memory_order_acquire)) {
       std::ifstream state("/proc/self/task/" + std::to_string(id) + "/syscall");
       long number;
-      unsigned long address, operation;
-      if (state >> number >> std::hex >> address >> operation && number == SYS_futex &&
-          operation == FUTEX_WAIT_BITSET_PRIVATE) {
+      if (state >> std::dec >> number && number == SYS_ppoll) {
         blocked = true;
         break;
       }
