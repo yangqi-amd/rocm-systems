@@ -1368,6 +1368,26 @@ TEST(GpuVmTranslation, RootReplacementRotatesCacheWriteProofAndLineage) {
   EXPECT_EQ(invalidated->cache_write_sequence(), 0u);
 }
 
+TEST(GpuVmTranslation, ProcessTlbFlushPreservesSdmaOnlyUntilRootChangeOrRevocation) {
+  GpuVm vm(kGc9PageTable);
+  auto physical = std::make_shared<TestPhysicalMemory>();
+  const auto handle = vm.register_gfx_address_space(7, 0x1000, physical);
+  ASSERT_TRUE(handle);
+  auto old = vm.snapshot_pinned(handle, GpuVm::PinKind::SdmaPacket);
+  ASSERT_TRUE(old);
+  ASSERT_TRUE(vm.replace_gfx_address_space_root(handle, 0x1000, physical));
+  auto current = vm.snapshot_pinned(handle, GpuVm::PinKind::SdmaPacket);
+  ASSERT_TRUE(current);
+  EXPECT_FALSE(old->revoked());
+  ASSERT_TRUE(vm.invalidate(handle, GpuVm::Invalidation::ProcessTlbFlush));
+  EXPECT_TRUE(old->revoked());
+  EXPECT_FALSE(current->revoked());
+  ASSERT_TRUE(vm.invalidate(handle, GpuVm::Invalidation::ProcessTlbFlush));
+  EXPECT_FALSE(current->revoked());
+  ASSERT_TRUE(vm.invalidate(handle));
+  EXPECT_TRUE(current->revoked());
+}
+
 TEST(GpuVmTranslation, ConcurrentWritesAreCountedAcrossSnapshotsAndWorkerReuse) {
   GpuVm vm;
   const auto handle = vm.register_translated(7, std::make_shared<ByteTranslator>(),
@@ -3166,6 +3186,64 @@ TEST(GpuVmTranslationTest, CommittedDeferredChunkAdvancesOnceAcrossInvalidation)
   EXPECT_EQ(result, initial);
   EXPECT_EQ(memory->backing->posts, 1u);
   EXPECT_EQ(memory->backing->read_effects, 1u);
+}
+
+TEST(GpuVmTranslationTest, ProcessTlbFlushAfterDeferredWriteKeepsCompletedPrefix) {
+  ::rocjitsu::test::AsyncVmHarness sim;
+  auto memory = std::make_shared<::rocjitsu::test::AsyncVmMemory>(*sim.owner, 0x200, 0x100, 0x104);
+  GpuVm vm;
+  const auto handle = vm.register_translated(7, memory, memory);
+  const auto pin = vm.snapshot_pinned(handle, GpuVm::PinKind::SdmaPacket);
+  ASSERT_TRUE(pin);
+  const auto worker = pin->share_for_worker();
+  std::array<std::byte, 8> bytes;
+  bytes.fill(std::byte{0x35});
+  std::size_t progress = 0;
+  VmTransferToken token;
+  ASSERT_EQ(worker.write(0x100, bytes, progress, token), VmAccessOutcome::Unavailable);
+  ASSERT_TRUE(sim.engine.step());
+  VmTransferToken moved(std::move(token));
+  ASSERT_EQ(worker.write(0x100, bytes, progress, moved), VmAccessOutcome::Unavailable);
+  ASSERT_EQ(progress, 4u);
+  ASSERT_FALSE(moved.pending());
+
+  ASSERT_TRUE(vm.invalidate(handle, GpuVm::Invalidation::ProcessTlbFlush));
+  ASSERT_TRUE(pin->is_current());
+  ASSERT_EQ(worker.write(0x100, bytes, progress, moved), VmAccessOutcome::Complete);
+  EXPECT_EQ(progress, bytes.size());
+  EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(), memory->backing->bytes.begin() + 0x100));
+  EXPECT_EQ(memory->backing->posts, 1u);
+  EXPECT_EQ(memory->backing->write_effects, 1u);
+}
+
+TEST(GpuVmTranslationTest, ProcessTlbFlushDistinguishesUnsubmittedAndAbandonedWrites) {
+  ::rocjitsu::test::AsyncVmHarness sim;
+  auto memory = std::make_shared<::rocjitsu::test::AsyncVmMemory>(*sim.owner, 0x200, 0x100, 0x108);
+  GpuVm vm;
+  const auto handle = vm.register_translated(7, memory, memory);
+  const auto pin = vm.snapshot_pinned(handle, GpuVm::PinKind::SdmaPacket);
+  ASSERT_TRUE(pin);
+  const std::array bytes{std::byte{7}};
+  std::size_t progress = 0;
+  VmTransferToken token;
+  const auto retry = [] {
+    return CacheMaintenanceResult{.outcome = CacheMaintenanceOutcome::Retry};
+  };
+  ASSERT_EQ(pin->write(0x100, bytes, progress, token, true, retry), VmAccessOutcome::Unavailable);
+  ASSERT_FALSE(token.pending());
+  ASSERT_EQ(memory->backing->posts, 0u);
+  ASSERT_TRUE(vm.invalidate(handle, GpuVm::Invalidation::ProcessTlbFlush));
+  ASSERT_TRUE(pin->is_current());
+
+  ASSERT_EQ(pin->write(0x100, bytes, progress, token), VmAccessOutcome::Unavailable);
+  ASSERT_TRUE(token.pending());
+  token = {};
+  ASSERT_TRUE(vm.invalidate(handle, GpuVm::Invalidation::ProcessTlbFlush));
+  EXPECT_TRUE(pin->revoked());
+  EXPECT_TRUE(sim.engine.step());
+  EXPECT_EQ(memory->backing->posts, 1u);
+  EXPECT_EQ(memory->backing->write_effects, 0u);
+  EXPECT_EQ(progress, 0u);
 }
 
 TEST(GpuVmTranslationTest, DeferredAccessRejectsUntokenizedAndExecutePaths) {

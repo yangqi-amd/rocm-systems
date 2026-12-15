@@ -200,7 +200,7 @@ SdmaRingStatus SdmaRingConsumer::service(uint64_t producer, std::size_t packet_b
     return latch(SdmaRingStatus::Malformed);
   }
   if (!access_) {
-    access_ = gpu_vm_->snapshot_pinned(config_.address_space);
+    access_ = gpu_vm_->snapshot_pinned(config_.address_space, GpuVm::PinKind::SdmaPacket);
     if (!access_) {
       return latch(SdmaRingStatus::Faulted);
     }
@@ -235,7 +235,7 @@ SdmaRingStatus SdmaRingConsumer::service(uint64_t producer, std::size_t packet_b
     if (cursor() == producer) {
       return SdmaRingStatus::Idle;
     }
-    access_ = gpu_vm_->snapshot_pinned(config_.address_space);
+    access_ = gpu_vm_->snapshot_pinned(config_.address_space, GpuVm::PinKind::SdmaPacket);
     if (!access_) {
       return latch(SdmaRingStatus::Faulted);
     }
@@ -350,7 +350,7 @@ SdmaRingStatus SdmaRingConsumer::service(uint64_t producer, std::size_t packet_b
     if (retired_packets >= packet_budget) {
       return SdmaRingStatus::Runnable;
     }
-    access_ = gpu_vm_->snapshot_pinned(config_.address_space);
+    access_ = gpu_vm_->snapshot_pinned(config_.address_space, GpuVm::PinKind::SdmaPacket);
     if (!access_) {
       return latch(SdmaRingStatus::Faulted);
     }

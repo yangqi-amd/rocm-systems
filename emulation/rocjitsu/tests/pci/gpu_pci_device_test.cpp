@@ -19,6 +19,7 @@
 #include "rocjitsu/vm/amdgpu/pci/mmio_registers.h"
 #include "rocjitsu/vm/amdgpu/pci/physical_memory_access.h"
 #include "rocjitsu/vm/amdgpu/pci/register_symbols.h"
+#include "rocjitsu/vm/amdgpu/sdma_ring_consumer.h"
 #include "rocjitsu/vm/amdgpu/xcd.h"
 #include "rocjitsu/vm/soc.h"
 #include "rocjitsu/vm/topology_assembly.h"
@@ -2345,6 +2346,58 @@ TEST_F(GpuDeviceGfx950, Sdma4UserQueuesWriteThroughTheirVmidAndTrapOnTheirOwnRin
     write_register_at(rlc(slot, 0x12), 0);
     write_register_at(rlc(slot, 0), 1);
     EXPECT_EQ(soc_.sdma_queue_scheduler().active_queues(), 0u);
+  }
+}
+
+TEST_F(GpuDeviceGfx950, Sdma4CopyRewalksAfterAProcessTlbFlushWithoutReplayingThePrefix) {
+  using rocjitsu::amdgpu::SdmaRingStatus;
+  program_process();
+  program_compute_queue(true);
+  const auto handle = command_processor_.queue_address_space_for_test(0xfffe0000, 3);
+  ASSERT_TRUE(handle);
+  auto &vm = soc_.gpu_vm();
+  // Copy two dwords, one to each of two pages.
+  constexpr std::array<uint32_t, 7> copy{1, 7, 0, 0x10100, 0, 0x12ffc, 0};
+  for (std::size_t index = 0; index < copy.size(); ++index) {
+    store_dword(kRingPhysical + index * sizeof(uint32_t), copy[index]);
+  }
+  store_dword(kRingPhysical + 0x100, 10);
+  store_dword(kRingPhysical + 0x104, 20);
+  constexpr uint64_t second_pte = kDefaultProcessPtb + 0x13 * 8;
+  constexpr uint64_t original = kApiStatusPhysical;
+  constexpr uint64_t replacement = original + 0x1000;
+  for (bool writable : {true, false}) {
+    SCOPED_TRACE(writable);
+    store_vram_qword(second_pte, original | 0x63);
+    store_dword(replacement, 0);
+    store_qword(kReadPointerPhysical, 0);
+    const auto ordinary = vm.snapshot(handle);
+    const auto dispatch = vm.snapshot_pinned(handle);
+    ASSERT_TRUE(ordinary && dispatch);
+    rocjitsu::amdgpu::SdmaRingConsumer ring(
+        vm,
+        {.address_space = handle,
+         .ring_base = 0x10000,
+         .ring_bytes = 4096,
+         .read_pointer_address = 0x11000,
+         .initial_cursor = 0},
+        rocjitsu::amdgpu::SdmaPacketDialect::LegacyExtendedCount);
+    transport_.fail_next_write(original, simdojo::DmaAccessOutcome::Unavailable);
+    ASSERT_EQ(ring.service(sizeof(copy)), SdmaRingStatus::Blocked);
+    ASSERT_EQ(transport_.dword_at(kRingFencePhysical + 0xffc), 10u);
+    EXPECT_EQ(transport_.dword_at(kReadPointerPhysical), 0u);
+    store_dword(kRingFencePhysical + 0xffc, 11);
+    store_vram_qword(second_pte, replacement | (writable ? 0x63 : 0x23));
+    write_register_at(gc(0x894), 0x7c0008);
+    ASSERT_EQ(read_register_at(gc(0x8a6)), 8u);
+    EXPECT_TRUE(ordinary->revoked());
+    EXPECT_TRUE(dispatch->revoked());
+    EXPECT_EQ(ring.service(sizeof(copy)),
+              writable ? SdmaRingStatus::Idle : SdmaRingStatus::Faulted);
+    EXPECT_EQ(transport_.dword_at(kRingFencePhysical + 0xffc), 11u);
+    EXPECT_EQ(transport_.dword_at(original), 0u);
+    EXPECT_EQ(transport_.dword_at(replacement), writable ? 20u : 0u);
+    EXPECT_EQ(transport_.dword_at(kReadPointerPhysical), sizeof(copy));
   }
 }
 

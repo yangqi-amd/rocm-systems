@@ -111,7 +111,7 @@ bool AtHubBlockModel::publish_locked(uint32_t vmid) {
     return false;
   }
   if (handle && context.root == context.published_root) {
-    return vm_->invalidate(handle);
+    return vm_->invalidate(handle, amdgpu::GpuVm::Invalidation::ProcessTlbFlush);
   }
   auto physical = std::make_shared<PciPhysicalMemoryAccess>(*memory_);
   if (!handle) {
