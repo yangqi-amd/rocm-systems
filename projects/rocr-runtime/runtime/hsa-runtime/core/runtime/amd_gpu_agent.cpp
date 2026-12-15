@@ -1971,7 +1971,18 @@ hsa_status_t GpuAgent::DmaCopyFanOutOp(
   // With platform atomics one counter initialised to the group count serves all
   // groups. Without them the engine has no decrement packet, so each group
   // fences a signal of its own to 0 and the epilogue polls every one of them.
-  const bool use_body_signals = !fused && !coordinator->PlatformAtomicSupport();
+  //
+  // A single shared rendezvous counter is only safe when every participating
+  // engine group can decrement it atomically; the coordinator's own support
+  // does not speak for the others, since each engine resolves from its own
+  // link info and a classic-path group with no decrement packet dereferences
+  // a null body signal when this decision assumed a shared atomic counter.
+  bool all_groups_atomic = coordinator->PlatformAtomicSupport();
+  for (const auto& grp : engine_groups) {
+    if (!all_groups_atomic) break;
+    all_groups_atomic = engines[grp.second[0]].blit->PlatformAtomicSupport();
+  }
+  const bool use_body_signals = !fused && !all_groups_atomic;
   const size_t num_groups = engine_groups.size();
 
   // On the fused path the coordinator never waits on its own contribution: its
