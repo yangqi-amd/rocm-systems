@@ -12,6 +12,7 @@
 #include "rocjitsu/vm/amdgpu/command_processor.h"
 #include "rocjitsu/vm/amdgpu/compute_queue_binding_factory.h"
 #include "rocjitsu/vm/amdgpu/cu/compute_unit.h"
+#include "rocjitsu/vm/amdgpu/hsa_clock.h"
 #include "rocjitsu/vm/amdgpu/pci/bar_access_trace.h"
 #include "rocjitsu/vm/amdgpu/pci/gpu_pci_device.h"
 #include "rocjitsu/vm/amdgpu/pci/gpu_pci_device_spec.h"
@@ -2208,6 +2209,36 @@ TEST_F(GpuDeviceGfx950, ExposesPostedAtomShadowAndSinglePartitionRegisters) {
   EXPECT_EQ(read_register_at(gc(0x642)), 2u << 19);
   EXPECT_EQ(read_register_at(0x1285 * 4), 1u);
   EXPECT_EQ(read_register_at(0x1885 * 4), 1u);
+}
+
+TEST_F(GpuDeviceGfx950, RlcClockCaptureLatchesTheProfilingClock) {
+  constexpr uint64_t low = (0xa000 + 0x4c24) * 4;
+  constexpr uint64_t high = low + 4;
+  constexpr uint64_t capture = low + 8;
+  const auto read_clock = [&] {
+    const uint32_t lo = read_register_at(low);
+    return (uint64_t{read_register_at(high)} << 32) | lo;
+  };
+  const auto sample = [&] {
+    const auto before = rocjitsu::amdgpu::gpu_timestamp(rocjitsu::IsaFamily::Cdna4);
+    write_register_at(capture, 1);
+    const auto after = rocjitsu::amdgpu::gpu_timestamp(rocjitsu::IsaFamily::Cdna4);
+    const auto value = read_clock();
+    EXPECT_GE(value, before);
+    EXPECT_LE(value, after);
+    return value;
+  };
+
+  EXPECT_EQ(read_clock(), 0u);
+  const auto first = sample();
+  write_register_at(low, 0);
+  write_register_at(high, 0);
+  write_register_at(capture, 2);
+  EXPECT_EQ(read_clock(), first);
+  EXPECT_GT(sample(), first);
+  ASSERT_TRUE(device_.reset(simdojo::ResetKind::FunctionLevel).succeeded());
+  EXPECT_EQ(read_clock(), 0u);
+  EXPECT_GT(sample(), first);
 }
 
 TEST_F(GpuDeviceGfx950, FlushesEmptyHubThenPublishesOnlyAnEnabledValidGart) {
