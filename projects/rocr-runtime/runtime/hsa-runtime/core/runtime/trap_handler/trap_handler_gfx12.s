@@ -293,7 +293,7 @@
 .else
   // GFX12.0 (single-XCC): Should never reach here since per_xcc_size == 0 on single-XCC.
   // If we somehow get here, exit trap safely rather than using incorrect HW_ID1 bits.
-  s_branch          .exit_trap
+  s_branch          .exit_pcs_trap
 .endif
 
   // Calculate offset: xcc_id * per_xcc_size -> ttmp[4:5]
@@ -1163,6 +1163,25 @@
   s_setreg_imm32_b32 hwreg(HW_REG_EXCP_FLAG_PRIV, SQ_WAVE_EXCP_FLAG_PRIV_HT_SHIFT,1), 0
   // Clear the perf_snapshot flag
   s_setreg_imm32_b32 hwreg(HW_REG_EXCP_FLAG_PRIV, SQ_WAVE_EXCP_FLAG_PRIV_PERF_SNAPSHOT_SHIFT,1), 0
+
+  // A wave the first-level handler already halted (for example on a memory
+  // violation) was already reported once; the exception flags stay set while
+  // halted, so only take its PC sample here and do not report it again.
+  s_getreg_b32      ttmp2, hwreg(HW_REG_WAVE_STATE_PRIV, SQ_WAVE_STATE_PRIV_HALT_SHIFT, 1)
+  s_cmp_eq_u32      ttmp2, 0
+  s_cbranch_scc0    .exit_trap
+
+  // Report any other exception that was pending at entry instead of silently
+  // dropping it. Clear the trap ID first: a coincident s_trap has an
+  // un-advanced PC and will re-execute and be reported after s_rfe.
+.if .amdgcn.gfx_generation_minor == 0
+  // ttmp2/ttmp3 (and others this path reads) were read by a VALU restore
+  // above; wait out the SGPR-forwarding hazard before the SALU writes below.
+  s_wait_alu        0xfffe
+.endif
+  s_andn2_b32       ttmp1, ttmp1, SQ_WAVE_PC_HI_TRAP_ID_MASK
+  s_mov_b32         ttmp3, 0
+  s_branch          .check_exceptions
 
   // v[0:3] original user data
   // ttmp[0:1]

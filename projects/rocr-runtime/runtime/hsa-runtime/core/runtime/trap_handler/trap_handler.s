@@ -314,8 +314,10 @@ trap_entry:
 
   // Check if host_trap_buffers is NULL (not configured for hosttrap).
   // If NULL, exit cleanly - hosttrap and stochastic are mutually exclusive.
+  // Go through .pc_sampling_exit rather than .exit_trap so a pending exception
+  // is still reported instead of silently dropped.
   s_cmp_eq_u64                          ttmp[2:3], 0
-  s_cbranch_scc1                        .exit_trap
+  s_cbranch_scc1                        .pc_sampling_exit
 
   // Calculate offset directly into ttmp14:15 (TMA2 pointer no longer needed after loads complete)
   s_mul_i32                             ttmp14, ttmp4, ttmp5            // ttmp14 = lo32(offset)
@@ -332,8 +334,10 @@ trap_entry:
 
   // Check if host_trap_buffers is NULL (not configured for hosttrap).
   // If NULL, exit cleanly - nothing to do (no stochastic on GFX9.0-9.3).
+  // Go through .pc_sampling_exit rather than .exit_trap so a pending exception
+  // is still reported instead of silently dropped.
   s_cmp_eq_u64                          ttmp[2:3], 0
-  s_cbranch_scc1                        .exit_trap
+  s_cbranch_scc1                        .pc_sampling_exit
 
   s_mov_b64                             ttmp[14:15], ttmp[2:3]          // ttmp14:15 = host_trap_buffers
   s_branch                              .profile_trap_handlers_gfx9
@@ -384,8 +388,10 @@ trap_entry:
 
   // Check if stochastic_trap_buffers is NULL (not configured for stochastic).
   // If NULL, exit cleanly - nothing to do for this trap.
+  // Go through .pc_sampling_exit rather than .exit_trap so a pending exception
+  // is still reported instead of silently dropped.
   s_cmp_eq_u64                          ttmp[2:3], 0
-  s_cbranch_scc1                        .exit_trap
+  s_cbranch_scc1                        .pc_sampling_exit
 
   // Calculate offset directly into ttmp14:15 (TMA2 pointer no longer needed after loads complete)
   s_mul_i32                             ttmp14, ttmp4, ttmp5            // ttmp14 = lo32(offset)
