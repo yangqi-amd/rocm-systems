@@ -96,6 +96,7 @@ def fake_server(path: Path, behavior: str, supports_vfio: bool = True) -> None:
         "fail": "signal.sigwait({signal.SIGUSR1})\nraise SystemExit(23)\n",
         "exit_clean": "signal.sigwait({signal.SIGUSR1})\n",
         "fail_on_stop": ("signal.sigwait({signal.SIGTERM})\n" "raise SystemExit(23)\n"),
+        "hang_on_stop": "signal.sigwait({signal.SIGTERM})\nsignal.pause()\n",
     }
     socket_startup = (
         "socket_paths = [sys.argv[index + 1] for index, value in "
@@ -543,7 +544,7 @@ class RunVfioGuestTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     RUNNER.parse_arguments([*required, option, "12.5"])
 
-    def test_startup_timeout_must_be_positive_and_finite(self) -> None:
+    def test_timeouts_must_be_positive_and_finite(self) -> None:
         required = [
             "--kernel",
             "kernel",
@@ -558,30 +559,12 @@ class RunVfioGuestTest(unittest.TestCase):
             "--output",
             "output",
         ]
-        for value in ("0", "-1", "nan", "inf"):
-            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit):
-                    RUNNER.parse_arguments([*required, "--startup-timeout", value])
-
-    def test_probe_timeout_must_be_positive_and_finite(self) -> None:
-        required = [
-            "--kernel",
-            "kernel",
-            "--initramfs",
-            "initramfs",
-            "--qemu",
-            "qemu",
-            "--rocjitsu",
-            "rocjitsu",
-            "--config",
-            "config",
-            "--output",
-            "output",
-        ]
-        for value in ("0", "-1", "nan", "inf"):
-            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit):
-                    RUNNER.parse_arguments([*required, "--probe-timeout", value])
+        for option in ("--probe-timeout", "--startup-timeout", "--shutdown-timeout"):
+            for value in ("0", "-1", "nan", "inf"):
+                with self.subTest(option=option, value=value):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            RUNNER.parse_arguments([*required, option, value])
 
     def test_network_options_require_a_pair_and_one_socket_mode(self) -> None:
         required = [
@@ -1576,6 +1559,20 @@ class RunVfioGuestTest(unittest.TestCase):
             diagnostics = self.run_server_startup_timeout("ignore_sigterm")
         self.assertIn("killed it with SIGKILL", diagnostics)
 
+    def test_shutdown_timeout_fails_and_reaps_stalled_server_after_guest_passes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            status, diagnostics = self.run_fake_guest(
+                root, "hang_on_stop", extra_options=["--shutdown-timeout", "0.05"]
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("within 0.05 seconds after SIGTERM", diagnostics)
+            self.assertIn("killed it with SIGKILL", diagnostics)
+            self.assert_fake_processes_reaped(root)
+            self.assertFalse((root / "run/vfio-user.sock").exists())
+
     def test_clean_server_exit_while_qemu_runs_is_terminal(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1648,7 +1645,7 @@ class RunVfioGuestTest(unittest.TestCase):
 
         self.assertEqual(status, 0, diagnostics)
 
-    def test_multi_gpu_requests_shutdown_before_guest_log_validation(self) -> None:
+    def test_multi_gpu_reaps_server_before_guest_log_validation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             original_check = RUNNER.check_guest_log
@@ -1656,13 +1653,7 @@ class RunVfioGuestTest(unittest.TestCase):
             def check_after_shutdown(
                 path: Path, expected: list[str], rejected: list[str]
             ) -> None:
-                stopped = root / "rocjitsu.stop"
-                deadline = time.monotonic() + 2
-                while not stopped.exists() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertTrue(
-                    stopped.exists(), "server stop waited for guest log validation"
-                )
+                self.assert_fake_processes_reaped(root)
                 original_check(path, expected, rejected)
 
             with mock.patch.object(
