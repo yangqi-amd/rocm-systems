@@ -2786,14 +2786,31 @@ bool Runtime::VMFaultHandler(hsa_signal_value_t val, void* arg) {
         reason += "Unknown";
       }
 
-      faulty_agent = runtime_singleton_->agents_by_node_[fault.NodeId][0];
+      // Node id may not be present (e.g. racing or stale fault report). Look it
+      // up safely instead of operator[], which would insert an empty vector
+      // and make the [0] below undefined behavior.
+      if (faulty_agent == nullptr) {
+        auto fault_node_it = runtime_singleton_->agents_by_node_.find(fault.NodeId);
+        if (fault_node_it != runtime_singleton_->agents_by_node_.end() &&
+            !fault_node_it->second.empty()) {
+          faulty_agent = fault_node_it->second.front();
+        }
+      }
 
-      fprintf(
-          stderr,
-          "Memory access fault by GPU node-%u (Agent handle: %p) on address %p%s. Reason: %s.\n",
-          fault.NodeId, reinterpret_cast<void*>(faulty_agent->public_handle().handle),
-          reinterpret_cast<const void*>(fault.VirtualAddress),
-          (fault.Failure.Imprecise == 1) ? "(may not be exact address)" : "", reason.c_str());
+      if (faulty_agent != nullptr) {
+        fprintf(
+            stderr,
+            "Memory access fault by GPU node-%u (Agent handle: %p) on address %p%s. Reason: %s.\n",
+            fault.NodeId, reinterpret_cast<void*>(faulty_agent->public_handle().handle),
+            reinterpret_cast<const void*>(fault.VirtualAddress),
+            (fault.Failure.Imprecise == 1) ? "(may not be exact address)" : "", reason.c_str());
+      } else {
+        fprintf(
+            stderr,
+            "Memory access fault by GPU node-%u (unknown agent) on address %p%s. Reason: %s.\n",
+            fault.NodeId, reinterpret_cast<const void*>(fault.VirtualAddress),
+            (fault.Failure.Imprecise == 1) ? "(may not be exact address)" : "", reason.c_str());
+      }
 
 #ifndef NDEBUG
       PrintMemoryMapNear(reinterpret_cast<void*>(fault.VirtualAddress));
