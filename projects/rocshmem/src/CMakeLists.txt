@@ -28,7 +28,7 @@
 
 # Host-only sources: compiled without -fgpu-rdc into the shared host library
 target_sources(
-  rocshmem
+  rocshmem_host
   PRIVATE
     api_trace.cc
     backend_bc.cpp

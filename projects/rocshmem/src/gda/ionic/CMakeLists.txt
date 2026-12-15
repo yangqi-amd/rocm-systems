@@ -24,7 +24,7 @@
 
 if(GDA_IONIC)
 target_sources(
-  rocshmem
+  rocshmem_host
   PRIVATE
     backend_gda_ionic.cpp
 )

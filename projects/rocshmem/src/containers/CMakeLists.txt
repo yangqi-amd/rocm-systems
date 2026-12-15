@@ -34,7 +34,7 @@ target_sources(
 
 # strategies.cpp is host-only
 target_sources(
-  rocshmem
+  rocshmem_host
   PRIVATE
     strategies.cpp
 )

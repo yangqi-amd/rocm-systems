@@ -27,7 +27,7 @@
 ###############################################################################
 # Host-only RO sources
 target_sources(
-  rocshmem
+  rocshmem_host
   PRIVATE
     context_ro_host.cpp
     mpi_transport.cpp

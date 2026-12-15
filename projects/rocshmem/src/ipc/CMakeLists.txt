@@ -27,7 +27,7 @@
 ###############################################################################
 # ipc_team.cpp is host-only
 target_sources(
-  rocshmem
+  rocshmem_host
   PRIVATE
     ipc_team.cpp
 )

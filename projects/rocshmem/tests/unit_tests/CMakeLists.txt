@@ -135,7 +135,7 @@ target_link_libraries(
   ${PROJECT_NAME}
   PRIVATE
     MPI::MPI_CXX
-    roc::rocshmem_device
+    roc::rocshmem
 )
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/CMakeConstmemMock.cmake)

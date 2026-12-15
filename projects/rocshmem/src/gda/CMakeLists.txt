@@ -27,7 +27,7 @@
 ###############################################################################
 # Host-only GDA sources
 target_sources(
-  rocshmem
+  rocshmem_host
   PRIVATE
     context_gda_host.cpp
     ibv_wrapper.cpp

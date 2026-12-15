@@ -28,7 +28,7 @@ add_executable(rocshmem_info rocshmem_info.cpp)
 
 target_link_libraries(rocshmem_info
   PRIVATE
-    roc::rocshmem_device
+    roc::rocshmem
 )
 
 _rocshmem_set_native_link_jobs(rocshmem_info)

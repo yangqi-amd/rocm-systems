@@ -26,7 +26,7 @@
 # ADD ROCSHMEM TARGET FOR FILES IN CURRENT DIRECTORY
 ###############################################################################
 target_sources(
-  rocshmem
+  rocshmem_host
   PRIVATE
     host.cpp
 )
