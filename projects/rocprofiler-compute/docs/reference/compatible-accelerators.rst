@@ -57,6 +57,9 @@ ROCm Compute Profiler. See :doc:`rocm:reference/gpu-specs` for full AMD Instinct
       * - Phoenix and Hawk Point (gfx1103)
         - Supported ✅ (see :doc:`/conceptual/rdna/rdna-performance-model`)
 
+      * - GFX11.7 (gfx1170 and gfx1171)
+        - Supported ✅ (experimental, see :doc:`/conceptual/rdna/rdna-performance-model`)
+
   .. tab-item:: AMD Radeon GPUs
 
     .. list-table::
