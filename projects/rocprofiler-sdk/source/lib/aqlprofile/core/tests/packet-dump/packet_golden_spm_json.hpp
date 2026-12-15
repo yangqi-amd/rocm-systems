@@ -19,6 +19,8 @@ namespace aqlprofile
 namespace packet_dump
 {
 inline constexpr const char* spm_agent_check_override_env = "AQLPROFILE_SPM_OVERRIDE_AGENT_CHECK";
+inline constexpr const char* spm_sq_32bit_env             = "AQLPROFILE_SPM_ENABLE_SQ_32BIT";
+inline constexpr const char* spm_sq_even_lane_env         = "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE";
 
 struct spm_skipped_event
 {

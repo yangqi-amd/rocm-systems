@@ -29,14 +29,30 @@
     },
     "harness_environment": {
       "type": "object",
-      "description": "Environment variables set by the harness that change AQLProfile SPM behavior.",
+      "description": "Environment variables that change AQLProfile SPM behavior, with the values AQLProfile saw.",
       "additionalProperties": false,
       "required": [
-        "AQLPROFILE_SPM_OVERRIDE_AGENT_CHECK"
+        "AQLPROFILE_SPM_OVERRIDE_AGENT_CHECK",
+        "AQLPROFILE_SPM_ENABLE_SQ_32BIT",
+        "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE"
       ],
       "properties": {
         "AQLPROFILE_SPM_OVERRIDE_AGENT_CHECK": {
           "description": "Value seen by AQLProfile. A non-zero value bypasses the gfx90a and host SR-IOV agent checks so host state cannot change the result; null means the variable was unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "AQLPROFILE_SPM_ENABLE_SQ_32BIT": {
+          "description": "Value seen by AQLProfile. On gfx11 and later, overrides whether SQ SPM counters may use 32-bit depth: a value starting with 0 forbids it, any other non-empty value allows it, and an empty value keeps the default (forbidden on gfx12). null means the variable was unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE": {
+          "description": "Value seen by AQLProfile. On gfx11 and later, overrides whether 16-bit SQ SPM counters may use the even lanes: a value starting with 0 forbids it, any other non-empty value allows it, and an empty value keeps the default (forbidden on gfx12). null means the variable was unset.",
           "type": [
             "string",
             "null"

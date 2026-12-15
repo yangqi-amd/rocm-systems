@@ -20,8 +20,13 @@ using ordered_json = nlohmann::ordered_json;
 ordered_json
 harness_environment_json()
 {
-    const char* value = std::getenv(spm_agent_check_override_env);
-    return {{spm_agent_check_override_env, value ? ordered_json(value) : ordered_json(nullptr)}};
+    auto environment = ordered_json::object();
+    for(const char* name : {spm_agent_check_override_env, spm_sq_32bit_env, spm_sq_even_lane_env})
+    {
+        const char* value = std::getenv(name);
+        environment[name] = value ? ordered_json(value) : ordered_json(nullptr);
+    }
+    return environment;
 }
 
 ordered_json
