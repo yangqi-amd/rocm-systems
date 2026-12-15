@@ -36,6 +36,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <functional>
 #include <ios>
@@ -1102,6 +1103,11 @@ void RaceDetectorPlugin::onAmdgpuRoutedMemoryIssue(const amdgpu::RoutedMemoryIss
                  ? d.elem_size
                  : 0;
     };
+    const bool checkZeroOr = d.atomic_op == amdgpu::AtomicOp::OR &&
+                             arch == rocjitsu::IsaFamily::Cdna5 &&
+                             inst.amdgpu_operation() == amdgpu::Operation::DS_OR_B32 &&
+                             d.store_data.size() == wf.wf_size() * sizeof(uint32_t);
+    uint64_t zeroOrLanes = 0;
     const bool secondAccess = d.has_second_ds_address(wf.cu().arch(), ldsMask);
     IntervalSet src2Reads;
     const std::array<std::span<const uint64_t>, 2> addressSets{d.per_lane_addr,
@@ -1139,14 +1145,28 @@ void RaceDetectorPlugin::onAmdgpuRoutedMemoryIssue(const amdgpu::RoutedMemoryIss
           src2Reads.append(static_cast<int>(address), static_cast<int>(address + bytes));
           continue;
         }
+        laneBytes[set][lane] = static_cast<uint32_t>(bytes);
+        // A non-returning OR of zero neither changes the word nor exposes its old
+        // value (CDNA5 ISA 11.2.1). Keep the access for ordering, not data conflicts.
+        if (checkZeroOr && atomicWidth(address, bytes)) {
+          uint32_t operand;
+          std::memcpy(&operand, d.store_data.data() + lane * sizeof(operand), sizeof(operand));
+          if (operand == 0) {
+            zeroOrLanes |= uint64_t{1} << lane;
+            continue;
+          }
+        }
         if (ldsAccess.aligned_atomic_bytes && !atomicWidth(address, bytes)) {
           ldsAccess.aligned_atomic_bytes = 0;
         }
-        laneBytes[set][lane] = static_cast<uint32_t>(bytes);
         intervals.append(static_cast<int>(address), static_cast<int>(address + bytes));
       }
     }
     intervals.finalize();
+    ldsAccess.has_access_outside_intervals = zeroOrLanes != 0;
+    const auto conflictBytes = [&](size_t set, uint32_t lane) {
+      return zeroOrLanes & (uint64_t{1} << lane) ? 0 : static_cast<int>(laneBytes[set][lane]);
+    };
     // The global pipeline validates translations before touching mixed FLAT's LDS lanes.
     // Keep the counter positions at issue, and attach the LDS bytes at access.
     const bool defer_lds =
@@ -1171,7 +1191,7 @@ void RaceDetectorPlugin::onAmdgpuRoutedMemoryIssue(const amdgpu::RoutedMemoryIss
     if (defer_lds || checkReads || checkWrites) {
       for (uint32_t lane = 0; lane < wf.wf_size(); ++lane) {
         for (size_t set = 0; set < numAddressSets; ++set) {
-          const int bytes = static_cast<int>(laneBytes[set][lane]);
+          const int bytes = conflictBytes(set, lane);
           if (bytes == 0) {
             continue;
           }
@@ -1196,7 +1216,7 @@ void RaceDetectorPlugin::onAmdgpuRoutedMemoryIssue(const amdgpu::RoutedMemoryIss
     if (checkWrites && lds_waw_) {
       for (uint32_t lane = 0; lane < wf.wf_size(); ++lane) {
         for (size_t set = 0; set < numAddressSets; ++set) {
-          const int bytes = static_cast<int>(laneBytes[set][lane]);
+          const int bytes = conflictBytes(set, lane);
           if (bytes == 0) {
             continue;
           }
