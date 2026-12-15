@@ -49,9 +49,9 @@ class MesBlockModel;
 class AtHubBlockModel;
 class HqdBlockModel;
 class SdmaUserQueueBlockModel;
+struct PciBlockProfile;
 class SdmaBlockModel;
 class SmuBlockModel;
-struct PciBlockProfile;
 class NbifHdpBlockModel;
 namespace amdgpu {
 class SdmaPacketCallbacks;
@@ -63,8 +63,9 @@ struct SdmaQueueProgress;
 /// @brief The identity and bus shape a simulated GPU presents.
 class GpuPciDeviceSpec {
 public:
-  simdojo::PciId id;       ///< Identity to present in configuration space.
-  uint64_t vram_bytes = 0; ///< Local memory, which the driver reads back.
+  simdojo::PciId id;          ///< Identity to present in configuration space.
+  uint32_t asic_revision = 0; ///< ASIC stepping exposed by the register strap.
+  uint64_t vram_bytes = 0;    ///< Local memory, which the driver reads back.
   /// @brief Aperture onto that memory. Must be a power of two; derive it with
   /// @ref gpu_pci_spec_from_config rather than leaving it unset.
   uint64_t vram_aperture_bytes = 0;
