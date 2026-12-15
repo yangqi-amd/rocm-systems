@@ -129,6 +129,24 @@ spm_response_json(const spm_packet_streams& streams)
     };
 }
 
+// Walks a "/key/key" path one object key at a time. ordered_json's json_pointer overloads break
+// clang -Werror builds: nlohmann's key-type checks compare json_pointer with strings, which it
+// deprecates.
+template <typename JsonT>
+JsonT&
+section_at(JsonT& json, std::string_view path)
+{
+    auto* node = &json;
+    while(!path.empty())
+    {
+        path.remove_prefix(1);
+        const auto key = path.substr(0, path.find('/'));
+        node           = &node->at(std::string{key});
+        path.remove_prefix(key.size());
+    }
+    return *node;
+}
+
 void
 reference_baseline(ordered_json&       response,
                    const ordered_json& document,
@@ -138,12 +156,11 @@ reference_baseline(ordered_json&       response,
     if(baseline_case_index >= document.at("spm").size())
         throw std::runtime_error{"SPM baseline reference is not backward"};
 
-    const std::string baseline =
-        "/spm/" + std::to_string(baseline_case_index) + "/response" + section;
-    const ordered_json::json_pointer local{section};
-    if(response.at(local) != document.at(ordered_json::json_pointer{baseline}))
+    const auto& baseline = document.at("spm").at(baseline_case_index).at("response");
+    auto&       local    = section_at(response, section);
+    if(local != section_at(baseline, section))
         throw std::runtime_error{"SPM response section " + section + " differs from its baseline"};
-    response[local] = {{"$ref", "#" + baseline}};
+    local = {{"$ref", "#/spm/" + std::to_string(baseline_case_index) + "/response" + section}};
 }
 }  // namespace
 
