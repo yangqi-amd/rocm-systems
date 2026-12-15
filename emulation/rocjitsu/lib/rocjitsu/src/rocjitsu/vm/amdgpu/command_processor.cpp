@@ -2856,7 +2856,9 @@ CommandProcessor::dispatch_workgroups(DispatchEntry &entry) {
       return {.dispatched = 0, .outcome = VmAccessOutcome::Revoked};
     }
     std::optional<GpuVmAccess> replacement =
-        gpu_vm_ != nullptr ? gpu_vm_->snapshot_pinned(entry.address_space) : std::nullopt;
+        gpu_vm_ != nullptr
+            ? gpu_vm_->snapshot_pinned(entry.address_space, GpuVm::PinKind::AqlPacket)
+            : std::nullopt;
     if (!replacement) {
       return {.dispatched = 0, .outcome = VmAccessOutcome::Faulted};
     }
@@ -5229,7 +5231,7 @@ AqlAdmissionResult CommandProcessor::admit_aql_packet(const AqlPacketProcessRequ
       .address_space = queue->address_space,
       .execution_access = util::IntrusiveSharedPtr<GpuVmAccessSnapshot>::make(request.access),
       .execution_translation_epoch = request.access.info().translation_epoch,
-      .execution_cache_write_sequence = UINT64_MAX,
+      .execution_cache_write_sequence = request.access.cache_write_sequence(),
       .execution_effect_possible = {},
       .interrupt_sink = queue->interrupt_sink,
       .process_id = queue->process_id,
@@ -5360,12 +5362,11 @@ void CommandProcessor::fetch_from_queue(ComputeQueueRecord &queue, simdojo::Tick
     return;
   }
 
-  // One queue-service transaction observes one immutable address-space
-  // generation. A root replacement may affect the next retry, but it cannot
-  // splice new translations into queue-pointer, ring, dependency, admission,
-  // or consumer-pointer accesses that belong to this attempt.
+  // Queue pointers, packet admission and retirement share a pinned root.
+  // A process TLB flush can update page translations within that root.
   std::optional<GpuVmAccess> transaction_access =
-      gpu_vm_ != nullptr ? gpu_vm_->snapshot_pinned(queue.address_space) : std::nullopt;
+      gpu_vm_ != nullptr ? gpu_vm_->snapshot_pinned(queue.address_space, GpuVm::PinKind::AqlPacket)
+                         : std::nullopt;
   if (!transaction_access) {
     queue.faulted = true;
     return;

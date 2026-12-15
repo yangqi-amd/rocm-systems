@@ -460,8 +460,9 @@ public:
   [[nodiscard]] AddressSpaceHandle gart_address_space() const;
   enum class Invalidation { Revoke, ProcessTlbFlush };
   /// @brief Advance the translation version after a page-table invalidation.
-  /// @details A same-root process TLB flush can preserve synchronous SDMA
-  /// transactions. All other invalidations revoke every snapshot.
+  /// @details A same-root process TLB flush can preserve SDMA and translated
+  /// AQL pins when no deferred submission is pending or abandoned. Other
+  /// invalidations revoke every snapshot.
   [[nodiscard]] bool invalidate(AddressSpaceHandle handle,
                                 Invalidation kind = Invalidation::Revoke);
   /// @brief Retain an address space for a queue and return its routing metadata atomically.
@@ -475,7 +476,7 @@ public:
 
   /// @brief Capture current metadata and one coherent translator/backing/epoch tuple.
   [[nodiscard]] std::optional<GpuVmAccess> snapshot(AddressSpaceHandle handle) const;
-  enum class PinKind { Transaction, SdmaPacket };
+  enum class PinKind { Transaction, SdmaPacket, AqlPacket };
   /// @brief Capture a transaction snapshot that survives root replacement.
   /// @details Packet execution and guest-visible publication may retry after
   /// their semantic effects have committed. A pinned snapshot keeps those
