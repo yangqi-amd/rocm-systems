@@ -2570,6 +2570,7 @@ void check_read_only_offset_alias(bool force_text) {
     if (ioctl(maps, PROCMAP_QUERY, &query) == 0) {
       // Only a complete ioctl walk can produce the file keys below.
       set_syscall_error(SYS_read, EIO);
+      set_syscall_error(SYS_pread64, EIO);
     } else {
       ASSERT_TRUE(errno == ENOTTY || errno == ENOSYS || errno == EPERM || errno == EACCES)
           << strerror(errno);
@@ -2601,6 +2602,43 @@ TEST_F(MemoryBackingDeathTest, ReadOnlyOffsetAliasUsesFileKeyWithAndWithoutProcm
         },
         ::testing::ExitedWithCode(0), "");
   }
+}
+
+TEST(MemoryBackingTest, ConcurrentTextScansPreserveStablePagePermissions) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  constexpr size_t count = 384;
+  auto *region = static_cast<uint8_t *>(
+      mmap(nullptr, page * count, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(region, MAP_FAILED);
+  // Split the text across many reads. A native mapping change ahead
+  // of the stable pages shifts their byte offsets in /proc/self/maps.
+  for (size_t i = 32; i < count; i += 2)
+    ASSERT_EQ(mprotect(region + i * page, page, PROT_READ), 0);
+  std::atomic<unsigned> errors{0};
+  std::jthread changes([&](std::stop_token stop) {
+    while (!stop.stop_requested()) {
+      for (size_t i = 0; i < 32; i += 2)
+        if (syscall(SYS_mprotect, region + i * page, page, PROT_READ))
+          ++errors;
+      if (syscall(SYS_mprotect, region, page * 32, PROT_READ | PROT_WRITE))
+        ++errors;
+    }
+  });
+  {
+    std::array<std::jthread, 4> readers;
+    for (auto &reader : readers)
+      reader = std::jthread([&] {
+        set_syscall_error(SYS_ioctl, ENOTTY);
+        for (int scan = 0; scan != 64; ++scan)
+          if (rocjitsu::amdgpu::LegacyAddressSpaceTestAccess::page_writability(
+                  region + (count - 1) * page) != rocjitsu::amdgpu::PageWritability::Writable)
+            ++errors;
+      });
+  }
+  changes.request_stop();
+  changes.join();
+  EXPECT_EQ(errors.load(), 0u);
+  EXPECT_EQ(munmap(region, page * count), 0);
 }
 
 void check_file_export_across_ipc_namespaces() {

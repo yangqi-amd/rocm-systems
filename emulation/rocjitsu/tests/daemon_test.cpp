@@ -208,6 +208,41 @@ TEST(RocjitsuCliDaemon, LaunchesApplicationAfterDaemonIsReady) {
   EXPECT_FALSE(std::filesystem::exists(socket_path));
 }
 
+TEST(RocjitsuCliDaemon, VacantStandardSlotsRemainVacantOnlyInTheApplication) {
+  // The readiness pipe can take two low numbers. Releasing it must
+  // leave the daemon able to allocate even after the application
+  // restores its own files. Exercise each pair and the fully vacant case.
+  for (unsigned mask : {3u, 5u, 6u, 7u}) {
+    SCOPED_TRACE(mask);
+    ScopedTempDirectory directory;
+    ASSERT_TRUE(initialize_runtime_directory(directory, "rj-l-"));
+    const std::string runtime = directory.path() + "/rocjitsu";
+    std::string check;
+    for (int fd = 0; fd <= STDERR_FILENO; ++fd) {
+      check += "[ -L /proc/self/fd/" + std::to_string(fd) + " ] ";
+      check += (mask & (1u << fd)) ? "&& exit 42\n" : "|| exit 43\n";
+    }
+    check += "exec \"$1\" --gtest_filter=InterposerDupTest.TrackedMunmapFailureUsesLibcErrno "
+             "</dev/null >/dev/null 2>/dev/null";
+    const pid_t launcher = fork();
+    ASSERT_GE(launcher, 0);
+    if (launcher == 0) {
+      setenv("XDG_RUNTIME_DIR", directory.path().c_str(), 1);
+      setenv("ROCJITSU_RUNTIME_DIR", runtime.c_str(), 1);
+      for (int fd = 0; fd <= STDERR_FILENO; ++fd)
+        if (mask & (1u << fd))
+          close(fd);
+      execl(daemon_bin(), daemon_bin(), "--daemon", "--config", daemon_config(), "--", "/bin/sh",
+            "-c", check.c_str(), "stdio", interposer_dup_bin(), nullptr);
+      _exit(127);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(launcher, &status, 0), launcher);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+  }
+}
+
 class DaemonTest : public ::testing::Test {
 protected:
   // Config the daemon is launched with. The base fixture uses the plain KMD
@@ -586,6 +621,12 @@ TEST_F(DaemonTest, InterposerKfdOpenReplacesStaleDrmTrackingRemote) {
   EXPECT_EQ(r.exit_code, 0) << r.output;
 }
 
+TEST_F(DaemonTest, InterposerEventWaitThreadExitRemote) {
+  auto r =
+      run_hip_test(interposer_dup_bin(), "InterposerDupTest.EventWaitAllowsThreadExitFromSignal");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+}
+
 TEST_F(DaemonTest, InterposerKfdOverwriteRaceRemote) {
   auto r = run_hip_test(interposer_dup_bin(),
                         "InterposerDupTest.KfdOverwriteRaceKeepsRoutingConsistent");
@@ -602,6 +643,11 @@ TEST_F(DaemonTest, ForkserverChildrenInitializeIndependentBackends) {
 TEST_F(DaemonTest, InterposerDupReopenAfterPrimaryOverwriteRemote) {
   auto r = run_hip_test(interposer_dup_bin(),
                         "InterposerDupTest.ReopenAfterPrimaryOverwriteKeepsBackend");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+}
+
+TEST_F(DaemonTest, InterposerRemoteOpenAvoidsPendingTargets) {
+  auto r = run_hip_test(interposer_dup_bin(), "InterposerDupTest.RemoteOpenAvoidsPendingTargets");
   EXPECT_EQ(r.exit_code, 0) << r.output;
 }
 
@@ -626,6 +672,7 @@ TEST_F(DaemonTest, InterposerDup2OverPrimaryInvalidatesRemote) {
 TEST_F(DaemonTest, InterposerProcMapsNamesRemoteKfdMarker) {
   auto r = run_hip_test(interposer_dup_bin(), "InterposerDupTest.ProcMapsNamesRemoteKfdMarker");
   EXPECT_EQ(r.exit_code, 0) << r.output;
+  EXPECT_EQ(r.output.find("[  SKIPPED ]"), std::string::npos) << r.output;
 }
 
 TEST_F(DaemonTest, ShortHugeReplacementClearsSvmTail) {
@@ -640,6 +687,17 @@ TEST_F(DaemonTest, ShortHugeReplacementClearsSvmTail) {
 TEST_F(DaemonTest, ClientHostChangesClearOnlyReplacedSvmPolicy) {
   auto r = run_hip_test(interposer_dup_bin(),
                         "InterposerDupTest.ClientHostChangesClearOnlyReplacedSvmPolicy");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+}
+
+TEST_F(DaemonTest, InterposerStartupDuringNativeFifoWait) {
+  auto r = run_hip_test(interposer_dup_bin(), "InterposerDupTest.StartupDuringNativeFifoWait");
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+}
+
+TEST_F(DaemonTest, RemoteRenderGrowthPreservesBacking) {
+  auto r =
+      run_hip_test(interposer_dup_bin(), "InterposerDupTest.RemoteRenderGrowthPreservesBacking");
   EXPECT_EQ(r.exit_code, 0) << r.output;
 }
 
