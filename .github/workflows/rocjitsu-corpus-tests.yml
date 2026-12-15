@@ -195,6 +195,8 @@ jobs:
 
     steps:
       - name: Install base dependencies
+        # gdb lets the ConSan end-to-end driver record backtraces of a hung
+        # command before killing it.
         run: |
           sudo -n chmod 1777 /dev/shm
           df -h /dev/shm
@@ -203,6 +205,7 @@ jobs:
             build-essential \
             ca-certificates \
             curl \
+            gdb \
             git \
             libclang-rt-dev \
             libdrm-dev \
