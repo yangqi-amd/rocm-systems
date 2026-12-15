@@ -36,6 +36,7 @@ target_sources(
 target_sources(
   rocshmem_host
   PRIVATE
+    default_allocator.cpp
     memory_allocator.cpp
     dlmalloc.cpp
 )

@@ -33,8 +33,6 @@
 
 namespace rocshmem {
 
-HIPAllocator *default_allocator_{nullptr};
-
 SingleHeap::SingleHeap() {
 
   allocator_ = get_default_allocator();

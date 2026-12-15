@@ -36,6 +36,7 @@ target_sources(
     constmem.cpp
     envvar.cpp
     context_host.cpp
+    hipmodule_init.cpp
     mpi_instance.cpp
     rocshmem.cpp
     team.cpp

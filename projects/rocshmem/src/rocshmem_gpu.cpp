@@ -48,6 +48,7 @@
 #include "backend_bc.hpp"
 #include "constmem.hpp"
 #include "context_incl.hpp"
+#include "hipmodule_init.hpp"
 #include "team.hpp"
 #include "templates.hpp"
 #include "log.hpp"
@@ -166,99 +167,6 @@ __device__ void rocshmem_set_tdm_lds(void *lds, size_t lds_bytes) {
 __device__ void rocshmem_wg_finalize() {}
 
 
-/******************************************************************************
-* These host API use Device side symbol - ROCSHMEM_CTX_DEFAULT so it needs
-* to stay here to avoid getting pulled into other places in compilation
-******************************************************************************/
-
-__host__ void * rocshmem_get_device_ctx() {
-  rocshmem_ctx_t ctx = {nullptr, nullptr};
-  CHECK_HIP(hipMemcpyFromSymbol(&ctx, HIP_SYMBOL(ROCSHMEM_CTX_DEFAULT),
-                                sizeof(rocshmem_ctx_t)));
-  return ctx.ctx_opaque;
-}
-
-/**
- * Copies a device symbol from rocSHMEM to the user's HIP module
- * via device-to-device memcpy (graph-capture compatible).
- * Returns 0 on success, ROCSHMEM_ERROR on failure.
- */
-template <typename Symbol>
-static int copy_device_symbol_to_module(Symbol &builtin_symbol,
-    const char *module_symbol_name, size_t expected_size, hipModule_t module,
-    hipStream_t stream, const char *label) {
-  void *source {nullptr};
-  hipError_t err = hipGetSymbolAddress(&source, HIP_SYMBOL(builtin_symbol));
-  if (err != hipSuccess) {
-    LOG_ERROR("Failed to get address of built-in %s: %s",
-              label, hipGetErrorString(err));
-    return ROCSHMEM_ERROR;
-  }
-  if (source == nullptr) {
-    LOG_ERROR("Built-in %s has null address", label);
-    return ROCSHMEM_ERROR;
-  }
-
-  void *target {nullptr};
-  size_t symbol_size {0};
-  err = hipModuleGetGlobal(&target, &symbol_size, module, module_symbol_name);
-  if (err != hipSuccess) {
-    LOG_ERROR("Failed to get %s symbol from module: %s",
-              label, hipGetErrorString(err));
-    return ROCSHMEM_ERROR;
-  }
-  if (symbol_size != expected_size) {
-    LOG_ERROR("Symbol size mismatch for %s. Expected %zu, got %zu",
-              label, expected_size, symbol_size);
-    return ROCSHMEM_ERROR;
-  }
-
-  err = hipMemcpyAsync(target, source, expected_size,
-                       hipMemcpyDeviceToDevice, stream);
-  if (err != hipSuccess) {
-    LOG_ERROR("Failed to copy %s to device: %s",
-              label, hipGetErrorString(err));
-    return ROCSHMEM_ERROR;
-  }
-  return ROCSHMEM_SUCCESS;
-}
-
-__host__ int rocshmem_hipmodule_init(hipModule_t module, hipStream_t stream) {
-  if (stream == nullptr) {
-    stream = hipStreamPerThread;
-  }
-
-  if (copy_device_symbol_to_module(ROCSHMEM_CTX_DEFAULT, "ROCSHMEM_CTX_DEFAULT",
-                                   sizeof(rocshmem_ctx_t), module, stream,
-                                   "ROCSHMEM_CTX_DEFAULT") != ROCSHMEM_SUCCESS) {
-    return ROCSHMEM_ERROR;
-  }
-  if (copy_device_symbol_to_module(device::ROCSHMEM_TEAM_WORLD,
-                                   "ROCSHMEM_TEAM_WORLD",
-                                   sizeof(rocshmem_team_t), module, stream,
-                                   "ROCSHMEM_TEAM_WORLD") != ROCSHMEM_SUCCESS) {
-    return ROCSHMEM_ERROR;
-  }
-  if (copy_device_symbol_to_module(device::ROCSHMEM_TEAM_SHARED,
-                                   "ROCSHMEM_TEAM_SHARED",
-                                   sizeof(rocshmem_team_t), module, stream,
-                                   "ROCSHMEM_TEAM_SHARED") != ROCSHMEM_SUCCESS) {
-    return ROCSHMEM_ERROR;
-  }
-  {
-    void *probe{nullptr}; size_t probe_size{0};
-    if (hipModuleGetGlobal(&probe, &probe_size, module,
-                           "_ZN8rocshmem8constmemE") == hipSuccess) {
-      copy_device_symbol_to_module(constmem, "_ZN8rocshmem8constmemE",
-                                   sizeof(constmem_t), module, stream,
-                                   "constmem");
-    } else {
-      LOG_WARN("constmem not in module — module does not use rocshmem "
-               "device APIs that read constmem directly");
-    }
-  }
-  return ROCSHMEM_SUCCESS;
-}
 
 /******************************************************************************
  ************************** Default Context Wrappers **************************
@@ -457,22 +365,44 @@ __device__ int translate_pe(rocshmem_ctx_t ctx, int pe) {
   }
 }
 
+// Strong override of the weak no-op in hipmodule_init.cpp: called by
+// constmem.cpp (host lib) to populate the constmem device global without
+// the host lib needing a direct data-symbol reference to it.
+void flush_constmem_to_device(const constmem_t &cm) {
+  hipError_t err = hipMemcpyToSymbol(HIP_SYMBOL(constmem), &cm, sizeof(constmem_t));
+  if (err != hipErrorInvalidSymbol) {
+    CHECK_HIP(err);
+  }
+}
+
 __host__ void set_internal_ctx(rocshmem_ctx_t *ctx) {
-  CHECK_HIP(hipMemcpyToSymbol(HIP_SYMBOL(ROCSHMEM_CTX_DEFAULT), ctx,
-                              sizeof(rocshmem_ctx_t), 0,
-                              hipMemcpyHostToDevice));
+  rocshmem_register_ctx_default(*ctx);
+  hipError_t err = hipMemcpyToSymbol(HIP_SYMBOL(ROCSHMEM_CTX_DEFAULT), ctx,
+                                     sizeof(rocshmem_ctx_t), 0,
+                                     hipMemcpyHostToDevice);
+  if (err != hipErrorInvalidSymbol) {
+    CHECK_HIP(err);
+  }
 }
 
 __host__ void set_team_world_device(rocshmem_team_t team_world) {
-  CHECK_HIP(hipMemcpyToSymbol(HIP_SYMBOL(device::ROCSHMEM_TEAM_WORLD), &team_world,
-                              sizeof(rocshmem_team_t), 0,
-                              hipMemcpyHostToDevice));
+  rocshmem_register_team_world(team_world);
+  hipError_t err = hipMemcpyToSymbol(HIP_SYMBOL(device::ROCSHMEM_TEAM_WORLD),
+                                     &team_world, sizeof(rocshmem_team_t), 0,
+                                     hipMemcpyHostToDevice);
+  if (err != hipErrorInvalidSymbol) {
+    CHECK_HIP(err);
+  }
 }
 
 __host__ void set_team_shared_device(rocshmem_team_t team_shared) {
-  CHECK_HIP(hipMemcpyToSymbol(HIP_SYMBOL(device::ROCSHMEM_TEAM_SHARED), &team_shared,
-                              sizeof(rocshmem_team_t), 0,
-                              hipMemcpyHostToDevice));
+  rocshmem_register_team_shared(team_shared);
+  hipError_t err = hipMemcpyToSymbol(HIP_SYMBOL(device::ROCSHMEM_TEAM_SHARED),
+                                     &team_shared, sizeof(rocshmem_team_t), 0,
+                                     hipMemcpyHostToDevice);
+  if (err != hipErrorInvalidSymbol) {
+    CHECK_HIP(err);
+  }
 }
 
 __device__ ContextTy *get_internal_ctx(rocshmem_ctx_t ctx) {

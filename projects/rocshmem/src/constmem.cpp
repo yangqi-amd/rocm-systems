@@ -1,6 +1,7 @@
 #include "constmem.hpp"
 #include "backend_bc.hpp"
 #include "envvar.hpp"
+#include "hipmodule_init.hpp"
 #include "lds_stage.hpp"
 #if defined(USE_GDA)
 #include "gda/backend_gda.hpp"
@@ -164,7 +165,8 @@ void init_constant_memory(void) {
   }
 #endif
 
-  CHECK_HIP(hipMemcpyToSymbol(HIP_SYMBOL(constmem), &constmem_values, sizeof(constmem_t)));
+  rocshmem_register_constmem(constmem_values);
+  flush_constmem_to_device(constmem_values);
 }
 
 }  // namespace rocshmem
