@@ -33,6 +33,7 @@
 #    include "lib/rocprofiler-sdk/hsa/hsa.hpp"
 #    include "lib/rocprofiler-sdk/hsa/queue_controller.hpp"
 #    include "lib/rocprofiler-sdk/pc_sampling/cid_manager.hpp"
+#    include "lib/rocprofiler-sdk/pc_sampling/hsa_adapter.hpp"
 #    include "lib/rocprofiler-sdk/pc_sampling/parser/pc_record_interface.hpp"
 #    include "lib/rocprofiler-sdk/pc_sampling/service.hpp"
 #    include "lib/rocprofiler-sdk/pc_sampling/types.hpp"
@@ -139,6 +140,81 @@ TEST(pc_sampling_queue_hooks, exit_hook_marked_packet_with_null_session_is_noop)
 }
 
 #if ROCPROFILER_SDK_HSA_PC_SAMPLING > 0
+TEST(pc_sampling_queue_hooks, ring_reuse_flushes_only_when_samples_may_be_pending)
+{
+    namespace pcs        = rocprofiler::pc_sampling;
+    auto agent           = rocprofiler_agent_t{};
+    agent.id.handle      = 424243;
+    auto session         = std::make_shared<pcs::PCSAgentSession>();
+    session->agent       = &agent;
+    session->hsa_agent   = hsa_agent_t{42};
+    session->parser      = std::make_unique<PCSamplingParserContext>();
+    session->cid_manager = std::make_unique<pcs::PCSCIDManager>(session->parser.get());
+    auto service         = rocprofiler::context::pc_sampling_service{};
+    service.agent_sessions.emplace(agent.id, session);
+    auto& sessions = pcs::get_global_pc_sampling_sessions();
+    ASSERT_TRUE(sessions.wlock([&](auto& map) { return map.emplace(agent.id, session).second; }));
+    auto cleanup = rocprofiler::common::scope_destructor{
+        [&]() { sessions.wlock([&](auto& map) { map.erase(agent.id); }); }};
+
+    auto& table    = rocprofiler::hsa::get_table();
+    auto  amd      = *table.amd_ext_;
+    auto  sampling = *table.pc_sampling_ext_;
+    auto  restore  = rocprofiler::common::scope_destructor{
+        [&table, old_amd = table.amd_ext_, old_pcs = table.pc_sampling_ext_]() {
+            table.amd_ext_         = old_amd;
+            table.pc_sampling_ext_ = old_pcs;
+        }};
+    table.amd_ext_                = &amd;
+    table.pc_sampling_ext_        = &sampling;
+    amd.hsa_amd_queue_get_info_fn = [](hsa_queue_t*, hsa_queue_info_attribute_t attr, void* out) {
+        if(attr == HSA_AMD_QUEUE_INFO_AGENT)
+            *static_cast<hsa_agent_t*>(out) = hsa_agent_t{42};
+        else if(attr == HSA_AMD_QUEUE_INFO_DOORBELL_ID)
+            *static_cast<uint64_t*>(out) = 8;
+        else
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        return HSA_STATUS_SUCCESS;
+    };
+    static int  flushes               = 0;
+    static auto result                = HSA_STATUS_SUCCESS;
+    flushes                           = 0;
+    result                            = HSA_STATUS_SUCCESS;
+    sampling.hsa_ven_amd_pcs_start_fn = [](hsa_ven_amd_pcs_t) { return HSA_STATUS_SUCCESS; };
+    sampling.hsa_ven_amd_pcs_stop_fn  = sampling.hsa_ven_amd_pcs_start_fn;
+    sampling.hsa_ven_amd_pcs_flush_fn = [](hsa_ven_amd_pcs_t) {
+        ++flushes;
+        return result;
+    };
+
+    auto queue    = hsa_queue_t{};
+    queue.size    = 64;
+    auto dispatch = [&](uint64_t index) {
+        auto packet = pcs::hsa::generate_marker_packet_for_kernel(nullptr, {}, index + 1);
+        packet.marker.callback(&packet.marker, &queue, index);
+    };
+    dispatch(0);
+    dispatch(64);
+    EXPECT_EQ(flushes, 0);
+    pcs::hsa::pc_sampling_service_start(&service);
+    dispatch(128);  // The idle dispatch must still have populated the parser.
+    EXPECT_EQ(flushes, 1);
+    pcs::hsa::pc_sampling_service_stop(&service);
+    EXPECT_EQ(flushes, 2);  // Explicit drain.
+    dispatch(192);
+    dispatch(193);
+    EXPECT_EQ(flushes, 2);
+    pcs::hsa::pc_sampling_service_start(&service);
+    dispatch(257);
+    EXPECT_EQ(flushes, 3);
+    result = HSA_STATUS_ERROR;
+    pcs::hsa::pc_sampling_service_stop(&service);
+    EXPECT_EQ(flushes, 4);
+    result = HSA_STATUS_SUCCESS;
+    dispatch(321);  // Failed drain: buffered samples may still need the old mapping.
+    EXPECT_EQ(flushes, 5);
+}
+
 TEST(pc_sampling_queue_hooks, dispatch_provenance_controls_reference_retirement)
 {
     ASSERT_EQ(hsa_init(), HSA_STATUS_SUCCESS);
