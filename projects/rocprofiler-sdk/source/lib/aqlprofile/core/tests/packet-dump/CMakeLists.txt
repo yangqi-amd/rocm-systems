@@ -75,3 +75,11 @@ rocprofiler_add_unit_test(
         "AQLPROFILE_PACKET_FIXTURE_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/fixtures"
         "AQLPROFILE_PACKET_DUMP_PATH=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/packet-dumps"
     FAIL_REGULAR_EXPRESSION "${ROCPROFILER_DEFAULT_FAIL_REGEX}")
+
+# rocprofiler_add_unit_test also bakes ENVIRONMENT into the installed tests, which must
+# not write into the source tree.
+set_property(
+    TEST ${aqlprofile_packet_golden_TESTS}
+    APPEND
+    PROPERTY ENVIRONMENT_MODIFICATION
+             "AQLPROFILE_PACKET_DUMP_PATH=set:${CMAKE_CURRENT_SOURCE_DIR}/golden")

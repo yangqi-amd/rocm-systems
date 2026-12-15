@@ -5,7 +5,10 @@
 
 #include "lib/aqlprofile/core/commandbuffermgr.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <fstream>
 #include <iomanip>
@@ -299,13 +302,18 @@ record_document_bases(ordered_json&                         document,
 void
 write_json(const fs::path& path, const ordered_json& document)
 {
+    // Concurrent test processes write the same topology documents, so every write needs its own
+    // temporary file.
+    static std::atomic<uint64_t> temporary_count{0};
+
     const std::string contents  = document.dump(2) + '\n';
     fs::path          temporary = path;
-    temporary += ".tmp";
+    temporary += ".tmp." + std::to_string(::getpid()) + "." + std::to_string(temporary_count++);
 
     std::ofstream output{temporary, std::ios::trunc};
     if(!output.is_open()) throw std::runtime_error{"failed to open " + temporary.string()};
     output << contents;
+    output.flush();
     output.close();
     if(!output)
     {
@@ -318,8 +326,9 @@ write_json(const fs::path& path, const ordered_json& document)
     fs::rename(temporary, path, error);
     if(error)
     {
-        fs::remove(temporary);
-        throw std::runtime_error{"failed to replace " + path.string() + ": " + error.message()};
+        const auto message = "failed to replace " + path.string() + ": " + error.message();
+        fs::remove(temporary, error);
+        throw std::runtime_error{message};
     }
 }
 
