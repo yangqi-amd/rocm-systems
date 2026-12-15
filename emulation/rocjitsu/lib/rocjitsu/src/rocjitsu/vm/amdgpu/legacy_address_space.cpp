@@ -4,6 +4,7 @@
 #include "rocjitsu/vm/amdgpu/legacy_address_space.h"
 
 #include "rocjitsu/base/procmap_query.h"
+#include "rocjitsu/kmd/linux/libc_passthrough.h"
 
 namespace rocjitsu::amdgpu {
 
@@ -158,11 +159,11 @@ LegacyAddressSpace::find_backing_key_range(uintptr_t address, uint64_t generatio
 
     // The mapping lease pins shared VMAs across calls. Private regions use
     // virtual addresses, so the kernel can skip them during each refresh.
-    bool query_shared_mappings(long fd) {
+    bool query_shared_mappings(int fd) {
       struct procmap_query query {};
       query.size = sizeof(query);
       query.query_flags = PROCMAP_QUERY_VMA_SHARED | PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
-      while (::syscall(SYS_ioctl, fd, PROCMAP_QUERY, &query) == 0) {
+      while (host_call(libc_passthrough().ioctl, ::ioctl, fd, PROCMAP_QUERY, &query) == 0) {
         if (query.vma_start < query.query_addr || query.vma_end <= query.vma_start ||
             !(query.vma_flags & PROCMAP_QUERY_VMA_SHARED)) {
           return false;
@@ -175,11 +176,11 @@ LegacyAddressSpace::find_backing_key_range(uintptr_t address, uint64_t generatio
       return errno == ENOENT && !shared_mappings.empty();
     }
 
-    bool read_shared_mappings(long fd) {
+    bool read_shared_mappings(int fd) {
       std::string pending;
       char buffer[8192];
       for (;;) {
-        const long got = ::syscall(SYS_read, fd, buffer, sizeof(buffer));
+        const ssize_t got = host_call(libc_passthrough().read, ::read, fd, buffer, sizeof(buffer));
         if (got < 0 && errno == EINTR) {
           continue;
         }
@@ -221,8 +222,10 @@ LegacyAddressSpace::find_backing_key_range(uintptr_t address, uint64_t generatio
       index.complete = false;
       // Read the actual mappings, including views that existed before the
       // first KFD open. Bypass the interposer as in host_page_writability().
+      ScopedCancellationDisable guard;
       const int saved_errno = errno;
-      const long fd = ::syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC);
+      const int fd = host_call(libc_passthrough().openat, ::openat, AT_FDCWD, "/proc/self/maps",
+                               O_RDONLY | O_CLOEXEC);
       if (fd >= 0) {
         index.complete = index.query_shared_mappings(fd);
         if (!index.complete) {
@@ -231,7 +234,7 @@ LegacyAddressSpace::find_backing_key_range(uintptr_t address, uint64_t generatio
           index.shared_mappings.clear();
           index.complete = index.read_shared_mappings(fd);
         }
-        ::syscall(SYS_close, fd);
+        host_close_fd(fd);
       }
       errno = saved_errno;
       index.generation.store(generation, std::memory_order_release);
@@ -261,18 +264,20 @@ PageWritability LegacyAddressSpace::host_page_writability(const uint8_t *page, u
   if (proc_maps_open_failure_for_test_.load(std::memory_order_relaxed)) {
     return PageWritability::Indeterminate;
   }
+  ScopedCancellationDisable guard;
   const auto address = reinterpret_cast<uintptr_t>(page);
-  const long fd = ::syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  const int fd = host_call(libc_passthrough().openat, ::openat, AT_FDCWD, "/proc/self/maps",
+                           O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     return PageWritability::Indeterminate;
   }
 
+  const UniqueDriverFd maps(fd);
   // Ask the kernel for the VMA covering this page without walking unrelated mappings.
   struct procmap_query query {};
   query.size = sizeof(query);
   query.query_addr = address;
-  if (::syscall(SYS_ioctl, fd, PROCMAP_QUERY, &query) == 0) {
-    ::syscall(SYS_close, fd);
+  if (host_call(libc_passthrough().ioctl, ::ioctl, fd, PROCMAP_QUERY, &query) == 0) {
     if (vma_end) {
       *vma_end = query.vma_end;
     }
@@ -281,7 +286,6 @@ PageWritability LegacyAddressSpace::host_page_writability(const uint8_t *page, u
                                                             : PageWritability::Inaccessible;
   }
   if (errno == ENOENT) {
-    ::syscall(SYS_close, fd);
     return PageWritability::Inaccessible;
   }
 
@@ -291,7 +295,7 @@ PageWritability LegacyAddressSpace::host_page_writability(const uint8_t *page, u
   char chunk[8192];
   PageWritability answer = PageWritability::Indeterminate;
   for (bool reading = true; reading;) {
-    const long got = ::syscall(SYS_read, static_cast<int>(fd), chunk, sizeof(chunk));
+    const ssize_t got = host_call(libc_passthrough().read, ::read, fd, chunk, sizeof(chunk));
     if (got < 0) {
       // A signal arriving mid-read says nothing about the mapping.
       if (errno == EINTR) {
@@ -334,7 +338,6 @@ PageWritability LegacyAddressSpace::host_page_writability(const uint8_t *page, u
     }
     pending.erase(0, line_begin);
   }
-  ::syscall(SYS_close, static_cast<int>(fd));
   return answer;
 }
 

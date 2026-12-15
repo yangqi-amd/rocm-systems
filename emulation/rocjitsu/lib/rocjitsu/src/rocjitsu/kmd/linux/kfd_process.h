@@ -12,6 +12,7 @@
 #pragma once
 
 #include "rocjitsu/kmd/linux/events.h"
+#include "rocjitsu/kmd/linux/host_process.h"
 #include "rocjitsu/kmd/linux/kfd_topology.h"
 #include "rocjitsu/kmd/linux/libc_passthrough.h"
 #include "rocjitsu/vm/amdgpu/gpu_backing_range.h"
@@ -1329,7 +1330,7 @@ public:
     /// @brief Pins the target process identity and reports target exit.
     /// @details Prevents a stale session from being mistaken for a later process
     /// that reuses the same numeric pid.
-    UniqueDriverFd target_pidfd;
+    HostProcessMonitor target_identity;
 
     /// @brief Pins the target's procfs directory used for ptrace authorization.
     /// @details Status is opened relative to this descriptor so authorization
@@ -1341,7 +1342,7 @@ public:
     pid_t debugger_pid = 0;
 
     /// @brief Target exit was observed and owned resources were released.
-    /// @details Keeps the pinned pidfd identity until a racing DISABLE consumes
+    /// @details Keeps the pinned process identity until a racing DISABLE consumes
     /// the session, so numeric PID reuse cannot turn process exit into EINVAL.
     bool target_exited = false;
 
@@ -1357,7 +1358,7 @@ public:
     /// @brief Pins the debugger process identity and reports debugger exit.
     /// @details Mirrors the kernel's debugger-process notifier: the session is
     /// disabled when the debugger task exits, even if the target remains alive.
-    UniqueDriverFd debugger_pidfd;
+    HostProcessMonitor debugger_identity;
 
     /// @brief One programmed hardware address-watch register (TCP_WATCH0..3).
     struct AddressWatch {

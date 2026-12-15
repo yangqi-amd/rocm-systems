@@ -46,7 +46,6 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/un.h>
 #include <system_error>
 #include <thread>
@@ -236,7 +235,7 @@ void copy_resident_pages_to_backing(void *va, size_t length, int backing_fd) {
   void *temp = safe_mmap(nullptr, length, PROT_WRITE, MAP_SHARED, backing_fd, 0);
   if (temp != MAP_FAILED) {
     (void)copy_resident_host_pages(temp, va, length);
-    syscall(SYS_munmap, temp, length);
+    host_call(libc_passthrough().munmap, ::munmap, temp, length);
   }
 }
 
@@ -471,7 +470,7 @@ RemoteDriver::BackingLookup RemoteDriver::find_backing_for_addr(void *addr, size
       // caller's backing lookup/mmap, operating on a closed/reused fd. The
       // dup is taken under rpc_mutex_, the same lock close() holds, so the stored
       // fd is guaranteed still open here. The caller MUST close the returned fd.
-      int dup_fd = static_cast<int>(syscall(SYS_fcntl, r.backing_fd, F_DUPFD_CLOEXEC, 0));
+      int dup_fd = host_call(libc_passthrough().fcntl, ::fcntl, r.backing_fd, F_DUPFD_CLOEXEC, 0);
       if (dup_fd < 0) {
         // The range matched but we could not hand out a descriptor. Report this
         // distinctly so the caller fails the mmap rather than silently falling
@@ -492,7 +491,7 @@ RemoteDriver::BackingLookup RemoteDriver::find_backing_for_addr(void *addr, size
 
 RemoteDriver::RemoteDriver(int sock_fd, std::function<void()> on_disconnect)
     : sock_(sock_fd), on_disconnect_(std::move(on_disconnect)) {
-  shutdown_efd_ = static_cast<int>(syscall(SYS_eventfd2, 0, EFD_CLOEXEC | EFD_NONBLOCK));
+  shutdown_efd_ = host_call(libc_passthrough().eventfd, ::eventfd, 0, EFD_CLOEXEC | EFD_NONBLOCK);
 }
 
 RemoteDriver::~RemoteDriver() {
@@ -502,25 +501,19 @@ RemoteDriver::~RemoteDriver() {
     disconnect_monitor_started_ = false;
   }
   for (auto &[handle, fd] : handle_backings_) {
-    if (fd >= 0) {
-      syscall(SYS_close, fd);
-    }
+    host_close_fd(fd);
   }
   if (kfd_marker_ != nullptr) {
-    syscall(SYS_munmap, kfd_marker_, kfd_marker_size_);
+    host_call(libc_passthrough().munmap, ::munmap, kfd_marker_, kfd_marker_size_);
   }
-  if (sock_ >= 0) {
-    syscall(SYS_close, sock_);
-  }
-  if (shutdown_efd_ >= 0) {
-    syscall(SYS_close, shutdown_efd_);
-  }
+  host_close_fd(sock_);
+  host_close_fd(shutdown_efd_);
 }
 
 int RemoteDriver::poison_stream() {
   protocol_failed_.store(true, std::memory_order_release);
   if (sock_ >= 0) {
-    syscall(SYS_shutdown, sock_, SHUT_RDWR);
+    ::shutdown(sock_, SHUT_RDWR);
   }
   return -EPROTO;
 }
@@ -530,7 +523,7 @@ void RemoteDriver::watch_disconnect(int socket) {
   // Observe hangup independently of those waits and of the serialized RPC path.
   std::array<pollfd, 2> fds{{{socket, POLLRDHUP, 0}, {shutdown_efd_, POLLIN, 0}}};
   for (;;) {
-    const long rc = syscall(SYS_ppoll, fds.data(), fds.size(), nullptr, nullptr, 0);
+    const int rc = ::ppoll(fds.data(), fds.size(), nullptr, nullptr);
     if (rc < 0 && errno == EINTR) {
       continue;
     }
@@ -558,8 +551,9 @@ int RemoteDriver::open() {
   drm_path_.clear();
   // Drain the shutdown eventfd so it doesn't immediately wake pollers.
   if (shutdown_efd_ >= 0) {
+    ScopedCancellationDisable guard;
     uint64_t val = 0;
-    syscall(SYS_read, shutdown_efd_, &val, sizeof(val));
+    host_call(libc_passthrough().read, ::read, shutdown_efd_, &val, sizeof(val));
   }
   std::lock_guard<std::mutex> lock(rpc_mutex_);
   potential_host_svm_ranges_.clear();
@@ -662,7 +656,7 @@ int RemoteDriver::open() {
     return fd;
   }
   if (shutdown_efd_ < 0) {
-    syscall(SYS_close, fd);
+    host_close_fd(fd);
     errno = EMFILE;
     return -1;
   }
@@ -675,7 +669,7 @@ int RemoteDriver::open() {
       },
       this);
   if (started != 0) {
-    syscall(SYS_close, fd);
+    host_close_fd(fd);
     errno = started;
     return -1;
   }
@@ -714,8 +708,8 @@ int RemoteDriver::reissue_synthetic_kfd_fd() {
   // debugger compatibility; the descriptor itself must be an eventfd so its
   // readiness follows debug notifications rather than regular-file semantics.
   if (kfd_marker_ == nullptr) {
-    auto marker_fd =
-        static_cast<int>(syscall(SYS_memfd_create, "rocjitsu_remote_kfd", MFD_CLOEXEC));
+    const int marker_fd = host_call(libc_passthrough().memfd_create, ::memfd_create,
+                                    "rocjitsu_remote_kfd", MFD_CLOEXEC);
     if (marker_fd < 0) {
       return -1;
     }
@@ -723,32 +717,32 @@ int RemoteDriver::reissue_synthetic_kfd_fd() {
     // PROT_NONE is only a pathname marker; mapping beyond EOF needs no file
     // growth and remains valid even when RLIMIT_FSIZE is zero.
     {
-      void *marker = reinterpret_cast<void *>(
-          syscall(SYS_mmap, nullptr, kMarkerSize, PROT_NONE, MAP_SHARED, marker_fd, 0));
+      void *marker = host_call(libc_passthrough().mmap, ::mmap, nullptr, kMarkerSize, PROT_NONE,
+                               MAP_SHARED, marker_fd, 0);
       if (marker != MAP_FAILED) {
         kfd_marker_ = marker;
         kfd_marker_size_ = kMarkerSize;
       }
     }
-    syscall(SYS_close, marker_fd);
+    host_close_fd(marker_fd);
   }
-  auto raw_fd = static_cast<int>(syscall(SYS_eventfd2, 0, EFD_CLOEXEC | EFD_NONBLOCK));
+  const int raw_fd =
+      host_call(libc_passthrough().eventfd, ::eventfd, 0, EFD_CLOEXEC | EFD_NONBLOCK);
   if (raw_fd < 0) {
     return -1;
   }
-  // Use the raw syscall, not fcntl(): this shared object exports an interposed
-  // fcntl with default visibility, so an unqualified call would re-enter the
-  // shim (reserve_dup_backend/untrack_dup, fd_mutex_) for a plain eventfd dup.
-  int fd = static_cast<int>(syscall(SYS_fcntl, raw_fd, F_DUPFD_CLOEXEC, fd_min));
-  syscall(SYS_close, raw_fd);
+  // Keep the internal eventfd out of interposer descriptor tracking.
+  int fd = host_call(libc_passthrough().fcntl, ::fcntl, raw_fd, F_DUPFD_CLOEXEC, fd_min);
+  host_close_fd(raw_fd);
   return fd;
 }
 
 void RemoteDriver::request_close() {
   closing_.store(true, std::memory_order_release);
   if (shutdown_efd_ >= 0) {
+    ScopedCancellationDisable guard;
     uint64_t val = 1;
-    syscall(SYS_write, shutdown_efd_, &val, sizeof(val));
+    host_call(libc_passthrough().write, ::write, shutdown_efd_, &val, sizeof(val));
   }
 }
 
@@ -777,14 +771,12 @@ int RemoteDriver::close() {
     }
 
     if (sock_ >= 0) {
-      syscall(SYS_close, sock_);
+      host_close_fd(sock_);
       sock_ = -1;
     }
 
     for (auto &[handle, fd] : handle_backings_) {
-      if (fd >= 0) {
-        syscall(SYS_close, fd);
-      }
+      host_close_fd(fd);
     }
     handle_backings_.clear();
     alloc_ranges_.clear();
@@ -869,9 +861,10 @@ int RemoteDriver::ioctl(unsigned long request, void *arg,
       // the poll timeout (5ms) for the next daemon poll iteration.
       // rpc_mutex_ is NOT held — other threads can send ioctls.
       if (shutdown_efd_ >= 0) {
+        ScopedCancellationDisable guard;
         struct pollfd pfd = {shutdown_efd_, POLLIN, 0};
         struct timespec ts = {0, 5'000'000};
-        syscall(SYS_ppoll, &pfd, 1, &ts, nullptr, 0);
+        ::ppoll(&pfd, 1, &ts, nullptr);
       } else {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
@@ -1291,7 +1284,7 @@ int RemoteDriver::send_ioctl_locked(unsigned long request, void *arg,
   // it.
   auto poison_reply = [&] {
     if (num_fds > 0 && received_fds[0] >= 0) {
-      syscall(SYS_close, received_fds[0]);
+      host_close_fd(received_fds[0]);
     }
     if (request == AMDKFD_IOC_EXPORT_DMABUF) {
       static_cast<kfd_ioctl_export_dmabuf_args *>(arg)->dmabuf_fd = static_cast<uint32_t>(-1);
@@ -1573,7 +1566,7 @@ int RemoteDriver::send_ioctl_locked(unsigned long request, void *arg,
       *promoted = true;
     }
     (void)send_host_vma_replaced_locked(va_addr, size, handle);
-    syscall(SYS_madvise, mapped, length, MADV_POPULATE_WRITE);
+    host_call(libc_passthrough().madvise, ::madvise, mapped, length, MADV_POPULATE_WRITE);
     return 0;
   };
 
@@ -1588,7 +1581,7 @@ int RemoteDriver::send_ioctl_locked(unsigned long request, void *arg,
         if (rc != 0) {
           // The daemon already allocated the BO. Undo that allocation before
           // publishing any client state or returning a disconnected snapshot.
-          syscall(SYS_close, received_fds[0]);
+          host_close_fd(received_fds[0]);
           kfd_ioctl_free_memory_of_gpu_args undo{};
           undo.handle = alloc_args->handle;
           alloc_args->handle = 0;
@@ -1638,7 +1631,7 @@ int RemoteDriver::send_ioctl_locked(unsigned long request, void *arg,
       int freed_backing = it->second;
       std::erase_if(alloc_ranges_,
                     [freed_backing](const AllocRange &r) { return r.backing_fd == freed_backing; });
-      syscall(SYS_close, freed_backing);
+      host_close_fd(freed_backing);
       handle_backings_.erase(it);
     }
   }
@@ -1695,7 +1688,8 @@ void *RemoteDriver::mmap(void *addr, size_t length, int prot, int flags, off_t o
       // Preserve committed pages before replacing an anonymous reservation.
       // A refused fixed mapping must not change permissions or existing BO aliases.
       if ((flags & MAP_FIXED) && addr && mapping_fd >= 0 &&
-          syscall(SYS_mprotect, addr, length, PROT_READ | PROT_WRITE) == 0) {
+          host_call(libc_passthrough().mprotect, ::mprotect, addr, length,
+                    PROT_READ | PROT_WRITE) == 0) {
         copy_resident_pages_to_backing(addr, length, mapping_fd);
       }
       mapped = safe_mmap(addr, length, PROT_READ | PROT_WRITE, mapping_flags, mapping_fd, 0);
@@ -1742,10 +1736,10 @@ void *RemoteDriver::mmap(void *addr, size_t length, int prot, int flags, off_t o
     }
     auto *mapped = map_client(mflags, mapping_backing);
     if (mapped != MAP_FAILED) {
-      syscall(SYS_madvise, mapped, length, MADV_POPULATE_WRITE);
+      host_call(libc_passthrough().madvise, ::madvise, mapped, length, MADV_POPULATE_WRITE);
     }
     if (mapped != MAP_FAILED && rocjitsu::kmd::is_device_memory_backing(mapping_backing)) {
-      syscall(SYS_madvise, mapped, length, MADV_DONTDUMP);
+      host_call(libc_passthrough().madvise, ::madvise, mapped, length, MADV_DONTDUMP);
     }
 
     return mapped;
@@ -1810,7 +1804,7 @@ int RemoteDriver::munmap(void *addr, size_t length,
     int host_result = -EPERM;
     const auto bare_mapping_change = [&] {
       auto host_lock = host_mapping_lock().lock_exclusive();
-      host_result = syscall(SYS_munmap, addr, length) == 0 ? 0 : -errno;
+      host_result = host_call(libc_passthrough().munmap, ::munmap, addr, length) == 0 ? 0 : -errno;
       return host_result == 0;
     };
     const std::array replaced{
@@ -2063,7 +2057,7 @@ int RemoteDriver::send_mmap(void *addr, size_t length, int prot, int flags, off_
   // -1, so nothing downstream would ever close it.
   auto poison_reply = [&] {
     if (num_fds > 0 && received_fds[0] >= 0) {
-      syscall(SYS_close, received_fds[0]);
+      host_close_fd(received_fds[0]);
     }
     return poison_stream();
   };

@@ -27,8 +27,6 @@ RJ_DIAGNOSTIC_IGNORE_PEDANTIC
 #include <uapi/linux/drm/drm.h>
 RJ_DIAGNOSTIC_POP
 
-#include "rocjitsu/kmd/linux/syscall_compat.h"
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -72,6 +70,29 @@ RJ_DIAGNOSTIC_POP
 #include <vector>
 
 namespace {
+
+// In the executable, RTLD_NEXT still sees the rocjitsu preload. Resolve
+// libc's own descriptor operations before arming swaps or starting threads.
+template <typename Function> Function libc_symbol(const char *name) {
+  void *libc = dlopen("libc.so.6", RTLD_NOLOAD | RTLD_LAZY);
+  if (!libc) {
+    std::abort();
+  }
+  auto function = reinterpret_cast<Function>(dlsym(libc, name));
+  dlclose(libc);
+  return function;
+}
+
+const auto native_close = libc_symbol<decltype(&::close)>("close");
+const auto native_dup = libc_symbol<decltype(&::dup)>("dup");
+const auto native_dup3 = libc_symbol<decltype(&::dup3)>("dup3");
+const auto native_fcntl = libc_symbol<decltype(&::fcntl)>("fcntl");
+const auto native_close_range = libc_symbol<int (*)(unsigned, unsigned, int)>("close_range");
+
+// fstatat works on libc versions predating the exported fstat symbol and
+// observes the underlying file even when the descriptor has a synthetic identity.
+int native_fstat(int fd, struct stat *info) { return fstatat(fd, "", info, AT_EMPTY_PATH); }
+
 struct RandomPause {
   std::atomic<bool> entered{false};
   std::atomic<bool> resume{false};
@@ -89,7 +110,8 @@ extern "C" __attribute__((visibility("default"))) ssize_t getrandom(void *buffer
       std::this_thread::yield();
     }
   }
-  return syscall(SYS_getrandom, buffer, size, flags);
+  static const auto next = reinterpret_cast<decltype(&getrandom)>(dlsym(RTLD_NEXT, "getrandom"));
+  return next(buffer, size, flags);
 }
 
 extern char **environ;
@@ -185,7 +207,7 @@ void check_hidden_backing_after_dup(HiddenBacking kind, bool use_dup3) {
   EXPECT_EQ(static_cast<uint64_t *>(remapped)[8], kMarker);
   ASSERT_EQ(close(target), 0);
   errno = 0;
-  EXPECT_EQ(syscall(SYS_fcntl, target, F_GETFD), -1);
+  EXPECT_EQ(native_fcntl(target, F_GETFD), -1);
   EXPECT_EQ(errno, EBADF) << "driver ownership swallowed the replacement's close";
 
   ASSERT_EQ(use_dup3 ? dup3(source, target, O_CLOEXEC) : dup2(source, target), target);
@@ -200,7 +222,7 @@ void check_hidden_backing_after_dup(HiddenBacking kind, bool use_dup3) {
     EXPECT_EQ(ioctl(kfd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args), 0);
   }
   EXPECT_EQ(close(kfd), 0);
-  EXPECT_GE(syscall(SYS_fcntl, target, F_GETFD), 0)
+  EXPECT_GE(native_fcntl(target, F_GETFD), 0)
       << "driver cleanup closed the application's replacement";
   EXPECT_EQ(close(target), 0);
   EXPECT_EQ(close(source), 0);
@@ -385,17 +407,18 @@ TEST(InterposerDupTest, BareRemapsPreserveDoorbellViews) {
 }
 
 // Replace the caller's file immediately after the extent probe, before
-// the host mmap. Use the raw syscall to avoid re-entering a driver lock.
+// the host mmap. Call libc directly to avoid re-entering a driver lock.
 namespace {
 thread_local int swap_target = -1;
 thread_local int swap_source = -1;
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) int fstatfs(int fd, struct statfs *fs) noexcept {
-  const int result = static_cast<int>(syscall(SYS_fstatfs, fd, fs));
+  static const auto next = reinterpret_cast<decltype(&fstatfs)>(dlsym(RTLD_NEXT, "fstatfs"));
+  const int result = next(fd, fs);
   if (result == 0 && swap_target >= 0) {
     const int target = std::exchange(swap_target, -1);
-    if (syscall(SYS_dup3, swap_source, target, O_CLOEXEC) < 0) {
+    if (native_dup3(swap_source, target, O_CLOEXEC) < 0) {
       return -1;
     }
   }
@@ -1591,7 +1614,7 @@ TEST(InterposerDupTest, FcntlDupfdReplacesStaleDrmTracking) {
 
   // Deliberately bypass the interposed close() so its DRM tracking entry stays
   // stale; the fcntl duplicate below must replace that stale entry safely.
-  ASSERT_EQ(syscall(SYS_close, stale_fd), 0);
+  ASSERT_EQ(native_close(stale_fd), 0);
   int reused = fcntl(second, F_DUPFD_CLOEXEC, stale_fd);
   ASSERT_EQ(reused, stale_fd);
 
@@ -1628,8 +1651,8 @@ TEST(InterposerDupTest, NonDrmDuplicatesClearStaleDrmTracking) {
   // Bypass the interposed close so both DRM entries remain stale, then force
   // ordinary-file duplicates onto those exact numbers. Successful duplication
   // must replace-or-clear tracking rather than preserving the old namespace.
-  ASSERT_EQ(syscall(SYS_close, stale_plain), 0);
-  ASSERT_EQ(syscall(SYS_close, stale_fcntl), 0);
+  ASSERT_EQ(native_close(stale_plain), 0);
+  ASSERT_EQ(native_close(stale_fcntl), 0);
   int plain = dup(ordinary);
   ASSERT_EQ(plain, stale_plain);
   int fcntl_dup = fcntl(ordinary, F_DUPFD_CLOEXEC, stale_fcntl);
@@ -1663,13 +1686,13 @@ TEST(InterposerDupTest, DrmCloseReuseRaceNeverMisclassifiesDuplicate) {
     drm_syncobj_create create{};
     ASSERT_EQ(ioctl(drm, DRM_IOCTL_SYNCOBJ_CREATE, &create), 0);
     struct stat drm_stat {};
-    ASSERT_EQ(syscall(SYS_fstat, drm, &drm_stat), 0);
+    ASSERT_EQ(native_fstat(drm, &drm_stat), 0);
 
     int replacement = make_sized_memfd(0x1000);
     ASSERT_GE(replacement, 0);
 
     struct stat replacement_stat {};
-    ASSERT_EQ(syscall(SYS_fstat, replacement, &replacement_stat), 0);
+    ASSERT_EQ(native_fstat(replacement, &replacement_stat), 0);
 
     std::barrier start(3);
     // Keep both workers alive until the intended fd operations finish. A worker's
@@ -1726,14 +1749,13 @@ TEST(InterposerDupTest, DrmCloseReuseRaceNeverMisclassifiesDuplicate) {
     }
 
     struct stat reused_stat {};
-    ASSERT_EQ(syscall(SYS_fstat, reuse_result.load(), &reused_stat), 0)
-        << "iteration=" << iteration;
+    ASSERT_EQ(native_fstat(reuse_result.load(), &reused_stat), 0) << "iteration=" << iteration;
     EXPECT_EQ(reused_stat.st_dev, replacement_stat.st_dev);
     EXPECT_EQ(reused_stat.st_ino, replacement_stat.st_ino);
 
     if (duplicate >= 0) {
       struct stat duplicate_stat {};
-      ASSERT_EQ(syscall(SYS_fstat, duplicate, &duplicate_stat), 0);
+      ASSERT_EQ(native_fstat(duplicate, &duplicate_stat), 0);
       drm_syncobj_destroy destroy{};
       destroy.handle = create.handle;
       if (duplicate_stat.st_dev == drm_stat.st_dev && duplicate_stat.st_ino == drm_stat.st_ino) {
@@ -1794,7 +1816,7 @@ int open_drm_render(uint32_t node) {
   // file. The raw stat prevents test ioctls from reaching a physical device.
   struct stat backing {
   }, reported{};
-  if (syscall(SYS_fstat, fd, &backing) != 0 || !S_ISREG(backing.st_mode) || backing.st_nlink != 0 ||
+  if (native_fstat(fd, &backing) != 0 || !S_ISREG(backing.st_mode) || backing.st_nlink != 0 ||
       fstat(fd, &reported) != 0 || !S_ISCHR(reported.st_mode) ||
       reported.st_rdev != makedev(226, minor)) {
     close(fd);
@@ -2840,9 +2862,11 @@ TEST(InterposerDrmTest, CloseRangeOfAKfdExportLeavesTheRecycledDescriptorOrdinar
   KfdExport buffer;
   ASSERT_TRUE(buffer.create(kfd, kPublicVram));
   const int number = buffer.dmabuf;
-  ASSERT_EQ(
-      syscall(SYS_close_range, static_cast<unsigned>(number), static_cast<unsigned>(number), 0u),
-      0);
+  if (native_close_range) {
+    ASSERT_EQ(native_close_range(number, number, 0), 0);
+  } else {
+    ASSERT_EQ(native_close(number), 0);
+  }
   const int render = open_drm_render();
   ASSERT_EQ(render, number);
   ASSERT_EQ(close(render), 0);
@@ -3007,7 +3031,7 @@ TEST(InterposerDrmTest, MappingStillSucceedsAtTheDescriptorLimit) {
     ~DescriptorLimitGuard() {
       setrlimit(RLIMIT_NOFILE, &original);
       for (int fd : descriptors) {
-        syscall(SYS_close, fd);
+        native_close(fd);
       }
     }
   } guard;
@@ -3016,7 +3040,7 @@ TEST(InterposerDrmTest, MappingStillSucceedsAtTheDescriptorLimit) {
   bounded.rlim_cur = std::min<rlim_t>(bounded.rlim_cur, 64);
   ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &bounded), 0);
   for (;;) {
-    const int extra = static_cast<int>(syscall(SYS_dup, file));
+    const int extra = native_dup(file);
     if (extra < 0) {
       break;
     }
@@ -6848,13 +6872,15 @@ TEST(InterposerSyncobjTest, TimelineWaitAllowsThreadExitFromSignal) {
   action.sa_handler = +[](int) { pthread_exit(nullptr); };
   sigemptyset(&action.sa_mask);
   ASSERT_EQ(sigaction(kExitSignal, &action, &old_action), 0);
-  std::atomic<pid_t> tid{0};
+  std::ifstream state;
+  std::atomic<bool> entered{false};
   bool cleaned_up = false, returned = false;
   std::thread waiter([&] {
     // Observe native cleanup even when C++ exception unwinding is disabled.
     pthread_cleanup_push(
         +[](void *argument) { *static_cast<bool *>(argument) = true; }, &cleaned_up);
-    tid.store(syscall(SYS_gettid), std::memory_order_release);
+    state.open("/proc/thread-self/syscall");
+    entered.store(true, std::memory_order_release);
     (void)call(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait);
     returned = true;
     pthread_cleanup_pop(0);
@@ -6864,8 +6890,9 @@ TEST(InterposerSyncobjTest, TimelineWaitAllowsThreadExitFromSignal) {
   bool blocked = false;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (std::chrono::steady_clock::now() < deadline) {
-    if (pid_t id = tid.load(std::memory_order_acquire)) {
-      std::ifstream state("/proc/self/task/" + std::to_string(id) + "/syscall");
+    if (entered.load(std::memory_order_acquire)) {
+      state.clear();
+      state.seekg(0);
       long number;
       if (state >> std::dec >> number && number == SYS_ppoll) {
         blocked = true;
@@ -6927,7 +6954,7 @@ void check_fresh_fork_backends(bool concurrent_mappings) {
         _exit(12);
       }
       struct stat info {};
-      if (syscall(SYS_fstat, kfd, &info) != 0 || S_ISCHR(info.st_mode)) {
+      if (native_fstat(kfd, &info) != 0 || S_ISCHR(info.st_mode)) {
         _exit(13); // The child must use a simulator descriptor, never host KFD.
       }
       if (close(kfd) != 0) {

@@ -95,7 +95,6 @@ RJ_DIAGNOSTIC_POP
 #include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -383,30 +382,17 @@ child_config_handoff(const std::string &cfg_file) {
   return rocjitsu::config::parse_dbt_runtime_config_handoff(contents);
 }
 
-void *raw_mmap_syscall(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-  // syscall(2) is the libc wrapper, not a raw inline syscall instruction: on
-  // kernel errors it returns -1 and sets errno. For mmap(2), success returns
-  // the mapped address; for munmap(2), success returns exactly 0.
-  long rc = syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
-  if (rc == -1) {
-    return MAP_FAILED;
+// A preload constructor can call our mapping hooks before the table is
+// published. Resolve just this operation without entering resolve() again
+// or reading partially initialized entries.
+template <typename Function, typename Result, typename... Args>
+Result early_host_call(const char *name, Result failure, Args... args) {
+  const auto operation = util::lookup_symbol<Function>(RTLD_NEXT, name);
+  if (!operation) {
+    errno = ENOSYS;
+    return failure;
   }
-  return reinterpret_cast<void *>(static_cast<uintptr_t>(rc));
-}
-
-void *raw_mremap_syscall(void *old_address, size_t old_size, size_t new_size, int flags,
-                         void *new_address) {
-  long rc = syscall(SYS_mremap, old_address, old_size, new_size, flags, new_address);
-  if (rc < 0) {
-    return MAP_FAILED;
-  }
-  return reinterpret_cast<void *>(static_cast<uintptr_t>(rc));
-}
-
-int raw_munmap_syscall(void *addr, size_t length) {
-  long rc = syscall(SYS_munmap, addr, length);
-  assert(rc == 0 || rc == -1);
-  return static_cast<int>(rc);
+  return operation(args...);
 }
 
 void rj_sigsegv_handler(int, siginfo_t *, void *) {
@@ -432,8 +418,26 @@ void preallocate_backing_fd_table() {
   if (!single_threaded || !*single_threaded) {
     return;
   }
+  const auto &host = rocjitsu::libc_passthrough();
+  // RTLD_NEXT can name another preload. Skip this optional optimization
+  // unless all four operations belong to the object reporting thread state.
+  // No preload callback may create a thread while the soft limit is raised.
+  Dl_info libc{};
+  if (!dladdr(single_threaded, &libc)) {
+    return;
+  }
+  const auto in_libc = [&](auto operation) {
+    Dl_info owner{};
+    return dladdr(reinterpret_cast<const void *>(operation), &owner) &&
+           owner.dli_fbase == libc.dli_fbase;
+  };
+  if (!in_libc(host.prlimit) || !in_libc(host.openat) || !in_libc(host.fcntl) ||
+      !in_libc(host.close)) {
+    return;
+  }
+  rocjitsu::ScopedCancellationDisable guard;
   struct rlimit original {};
-  if (syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, nullptr, &original) != 0) {
+  if (host.prlimit(0, RLIMIT_NOFILE, nullptr, &original) != 0) {
     return;
   }
   const bool raise_limit = original.rlim_cur <= SimulatedKfd::kBackingFdMin;
@@ -445,23 +449,19 @@ void preallocate_backing_fd_table() {
     // Temporarily lift it while this thread owns the process limit exclusively.
     struct rlimit temporary = original;
     temporary.rlim_cur = SimulatedKfd::kBackingFdMin + 1;
-    if (syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &temporary, nullptr) != 0) {
+    if (host.prlimit(0, RLIMIT_NOFILE, &temporary, nullptr) != 0) {
       return;
     }
   }
-  // Use only raw syscalls until the limit is restored: no callback can create a
-  // thread while the process limit differs from the application's setting.
-  const int temporary_fd =
-      static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0));
+  const int temporary_fd = host.openat(AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
   if (temporary_fd >= 0) {
-    const int high_fd = static_cast<int>(
-        syscall(SYS_fcntl, temporary_fd, F_DUPFD_CLOEXEC, SimulatedKfd::kBackingFdMin));
+    const int high_fd = host.fcntl(temporary_fd, F_DUPFD_CLOEXEC, SimulatedKfd::kBackingFdMin);
     if (high_fd >= 0) {
-      syscall(SYS_close, high_fd);
+      host.close(high_fd);
     }
-    syscall(SYS_close, temporary_fd);
+    host.close(temporary_fd);
   }
-  if (raise_limit && syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &original, nullptr) != 0) {
+  if (raise_limit && host.prlimit(0, RLIMIT_NOFILE, &original, nullptr) != 0) {
     std::fprintf(stderr, "rocjitsu: cannot restore descriptor limit: %s\n", std::strerror(errno));
   }
 }
@@ -497,14 +497,6 @@ public:
   static InterposerContext &ctx;
 
   static void init() {
-    // Grow the descriptor table before the backend starts worker threads. Growing
-    // a shared Linux descriptor table for the first high backing descriptor can
-    // wait for an RCU grace period. Keep the driver's existing descriptor range;
-    // only the table capacity survives these temporary descriptors. Failure is
-    // harmless, including when the hard descriptor limit excludes that range.
-    const int saved_errno = errno;
-    preallocate_backing_fd_table();
-    errno = saved_errno;
     new (storage_) InterposerContext();
     ctx.owner_pid_ = getpid();
     // Record the HOST KFD device identity once, here, while single-threaded and
@@ -564,6 +556,14 @@ public:
                    std::strerror(fork_error));
     }
     real().resolve();
+    // Grow the descriptor table before the backend starts worker threads. Growing
+    // a shared Linux descriptor table for the first high backing descriptor can
+    // wait for an RCU grace period. Keep the driver's existing descriptor range;
+    // only the table capacity survives these temporary descriptors. Failure is
+    // harmless, including when the hard descriptor limit excludes that range.
+    const int saved_errno = errno;
+    preallocate_backing_fd_table();
+    errno = saved_errno;
     // A library loaded with RTLD_LOCAL can still serve the C VM API while
     // libc owns the application's mappings. Enable the index only when our
     // mapping entry points actually own the process's global bindings.
@@ -585,64 +585,20 @@ public:
   }
 
   /// @brief Conservatively detect real GPU descriptors inherited outside this backend.
-  /// @details Only raw syscalls and stack storage are used in the child handler.
+  /// @details The child uses the already resolved table and stack storage.
   static bool inherits_real_gpu_descriptor() {
-    const int directory = static_cast<int>(
-        syscall(SYS_openat, AT_FDCWD, "/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0));
-    if (directory < 0) {
+    if (!real().ready()) {
       return true;
     }
-    struct DirectoryEntry {
-      uint64_t inode;
-      int64_t offset;
-      uint16_t record_size;
-      uint8_t type;
-      char name[1];
-    };
-    alignas(DirectoryEntry) char entries[4096];
-    bool found = false;
-    for (;;) {
-      const long count = syscall(SYS_getdents64, directory, entries, sizeof(entries));
-      if (count < 0 && errno == EINTR) {
-        continue;
-      }
-      if (count <= 0) {
-        found = count < 0;
-        break;
-      }
-      for (long offset = 0; offset < count;) {
-        const DirectoryEntry *entry = reinterpret_cast<const DirectoryEntry *>(entries + offset);
-        if (entry->record_size < offsetof(DirectoryEntry, name) + 2 ||
-            entry->record_size > count - offset) {
-          found = true;
-          break;
-        }
-        const char *name = entries + offset + offsetof(DirectoryEntry, name);
-        offset += entry->record_size;
-        if (*name < '0' || *name > '9') {
-          continue;
-        }
-        int fd = 0;
-        for (const char *digit = name; *digit >= '0' && *digit <= '9'; ++digit) {
-          fd = fd * 10 + (*digit - '0');
-        }
-        struct stat info {};
-        long status;
-        do {
-          status = syscall(SYS_fstat, fd, &info);
-        } while (status < 0 && errno == EINTR);
-        // An unclassified inherited descriptor may be a real GPU device.
-        if (status < 0 || is_real_gpu_device(info, ctx.host_kfd_rdev_)) {
-          found = true;
-          break;
-        }
-      }
-      if (found) {
-        break;
-      }
-    }
-    (void)syscall(SYS_close, directory);
-    return found;
+    return !rocjitsu::visit_open_descriptors([](int fd) {
+      struct stat info {};
+      int status;
+      do {
+        status = real().fstat_fn(fd, &info);
+      } while (status < 0 && errno == EINTR);
+      // An unclassified inherited descriptor may be a real GPU device.
+      return status == 0 && !is_real_gpu_device(info, ctx.host_kfd_rdev_);
+    });
   }
 
   /// @brief Give a forkserver child fresh interposer state before any GPU use.
@@ -1611,8 +1567,9 @@ public:
       if (notified || !fence || (!fence->is_signaled() && !fence->is_failed())) {
         return;
       }
+      rocjitsu::ScopedCancellationDisable guard;
       uint64_t value = 1;
-      if (event_fd->use([&](int fd) { return syscall(SYS_write, fd, &value, sizeof(value)); }) ==
+      if (event_fd->use([&](int fd) { return real().write(fd, &value, sizeof(value)); }) ==
           sizeof(value)) {
         notified = true;
       }
@@ -2274,7 +2231,7 @@ public:
   int create_sync_file_locked(const std::shared_ptr<SyncobjFence> &fence) {
     auto object = std::make_shared<SyncFile>();
     object->fence = fence;
-    const int fd = static_cast<int>(syscall(SYS_eventfd2, 0, EFD_CLOEXEC | EFD_NONBLOCK));
+    const int fd = real().eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd < 0) {
       return -errno;
     }
@@ -4633,29 +4590,28 @@ constexpr int kMremapDontunmapFlag = 4;
 static_assert(MREMAP_DONTUNMAP == kMremapDontunmapFlag);
 #endif
 
-/// @brief Run a bare mapping syscall with the layout held still.
+/// @brief Hold the layout lock during a host mapping operation.
 ///
 /// @details An emulated atomic holds a raw pointer across a writability check
-/// and the modify, so the layout must not change under it. Only the bare
-/// syscall is covered: the driver's own mapping paths re-enter the memory model
-/// and take its VMID lock, and the emulated atomic reaches this lock while
-/// already holding that one, so widening the region would invert them.
+/// and the update. The driver's surrounding work takes the VMID lock, which
+/// the emulated atomic already holds on entry. Extending the layout lock over
+/// that work would invert the lock order.
 /// @pre The caller owns the interposer state. A child that inherited an active
 /// backend must not reach this: the lock's holder may not have survived fork.
 /// Children of an unused context get a fresh lock in the atfork handler.
-template <typename F> auto with_host_mapping_held(F &&syscall) {
+template <typename F> auto with_host_mapping_held(F &&operation) {
   auto lock = rocjitsu::host_mapping_lock().lock_exclusive();
-  return syscall();
+  return operation();
 }
 
 std::shared_ptr<LinuxKfd> snapshot_local_driver() { return InterposerContext::ctx.driver(); }
 
 template <typename Result, typename F>
 Result with_svm_host_vma_update(std::span<const std::pair<uint64_t, uint64_t>> ranges,
-                                Result failure, F &&syscall) {
+                                Result failure, F &&operation) {
   Result result = failure;
   const auto bare_mapping_change = [&] {
-    result = with_host_mapping_held(syscall);
+    result = with_host_mapping_held(operation);
     return result != failure;
   };
   auto remote = InterposerContext::ctx.remote();
@@ -5253,8 +5209,7 @@ inline void rj_path_normalize(char *p) {
 /// or any mutex -- i.e. before touching anything inherited at all.
 ///
 /// Callers must already have confirmed real().ready(); this deliberately does not
-/// re-test it, because the not-ready early path differs per hook (raw syscall or
-/// dlsym) and must run first.
+/// re-test it, because each hook must handle early libc calls first.
 [[nodiscard]] inline bool rj_owns_interposer_state() {
   return InterposerContext::ctx.owned_by_current_process();
 }
@@ -5460,8 +5415,8 @@ RJ_INTERPOSER_EXPORT int close(int fd) {
   // A PRIME export fd also releases the BO state it retained. No-op for
   // non-dmabuf fds.
   //
-  // A record does not prove the fd is a dmabuf: close_range or a raw SYS_close leaves
-  // it behind on a number the kernel then reuses. The descriptor's own cleanup below
+  // A record does not prove the fd is a dmabuf: close_range or a close outside the interposer
+  // leaves it behind on a number the kernel then reuses. The descriptor's own cleanup below
   // therefore still runs, and only a descriptor nothing else tracks is closed here.
   const bool maybe_export = InterposerContext::ctx.has_gem_export(fd);
   const bool tracked_elsewhere = maybe_export && (InterposerContext::ctx.lookup(fd) != nullptr ||
@@ -6293,12 +6248,14 @@ void reconcile_dup_target(int newfd, std::optional<InterposerContext::DupBackend
 } // namespace
 
 RJ_INTERPOSER_EXPORT int dup2(int oldfd, int newfd) {
-  assert(InterposerContext::real().ready());
+  if (!InterposerContext::real().ready()) {
+    return early_host_call<decltype(&::dup2)>("dup2", -1, oldfd, newfd);
+  }
   if (!rj_owns_interposer_state()) {
     if (rj_child_refuses_fd(oldfd)) {
       return -1;
     }
-    return static_cast<int>(syscall(SYS_dup2, oldfd, newfd));
+    return InterposerContext::real().dup2(oldfd, newfd);
   }
   // dup2(fd, fd) is a POSIX no-op that leaves the descriptor live; mutating
   // tracking would drop a still-open ref. Forward without touching tracking.
@@ -6345,14 +6302,15 @@ RJ_INTERPOSER_EXPORT int dup2(int oldfd, int newfd) {
   return rc;
 }
 
-#ifdef SYS_dup3
 RJ_INTERPOSER_EXPORT int dup3(int oldfd, int newfd, int flags) {
-  assert(InterposerContext::real().ready());
+  if (!InterposerContext::real().ready()) {
+    return early_host_call<decltype(&::dup3)>("dup3", -1, oldfd, newfd, flags);
+  }
   if (!rj_owns_interposer_state()) {
     if (rj_child_refuses_fd(oldfd)) {
       return -1;
     }
-    return static_cast<int>(syscall(SYS_dup3, oldfd, newfd, flags));
+    return InterposerContext::real().dup3(oldfd, newfd, flags);
   }
   // dup3(fd, fd, ...) is required to fail with EINVAL without altering the
   // descriptor; do not mutate tracking before the syscall confirms that.
@@ -6395,7 +6353,6 @@ RJ_INTERPOSER_EXPORT int dup3(int oldfd, int newfd, int flags) {
   reconcile_dup_target(rc, reserved, std::move(overwritten_release), std::move(displaced_release));
   return rc;
 }
-#endif
 
 namespace {
 enum class FcntlArgKind { None, Int, Ptr };
@@ -6623,8 +6580,9 @@ RJ_INTERPOSER_EXPORT void *mmap64(void *addr, size_t length, int prot, int flags
 
 static void *mmap_impl(void *addr, size_t length, int prot, int flags, int fd, off_t offset,
                        int pin_error) {
-  if (!InterposerContext::real().ready() || !InterposerContext::real().mmap) {
-    return raw_mmap_syscall(addr, length, prot, flags, fd, offset);
+  if (!InterposerContext::real().ready()) {
+    return early_host_call<decltype(&::mmap)>("mmap", MAP_FAILED, addr, length, prot, flags, fd,
+                                              offset);
   }
   if (!rj_owns_interposer_state()) {
     if (rj_child_refuses_fd(fd)) {
@@ -6870,20 +6828,22 @@ static size_t host_mapping_page_size(uintptr_t address) {
   if (!may_start_hugetlb(address)) {
     return static_cast<size_t>(::getpagesize());
   }
-  const int fd = syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  rocjitsu::ScopedCancellationDisable guard;
+  const auto &host = InterposerContext::real();
+  const int fd = host.openat(AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
     struct procmap_query query {};
     query.size = sizeof(query);
     query.query_addr = address;
-    const int rc = syscall(SYS_ioctl, fd, PROCMAP_QUERY, &query);
-    syscall(SYS_close, fd);
+    const int rc = host.ioctl(fd, PROCMAP_QUERY, &query);
+    host.close(fd);
     if (rc == 0 && query.vma_page_size) {
       return query.vma_page_size;
     }
   }
   // Older kernels expose the same kernel page size in smaps. Avoid the
   // interposed procfs paths while holding the host mapping lock.
-  const int smaps = syscall(SYS_openat, AT_FDCWD, "/proc/self/smaps", O_RDONLY | O_CLOEXEC);
+  const int smaps = host.openat(AT_FDCWD, "/proc/self/smaps", O_RDONLY | O_CLOEXEC);
   if (smaps < 0) {
     return 0;
   }
@@ -6894,7 +6854,7 @@ static size_t host_mapping_page_size(uintptr_t address) {
   size_t kib = 0;
   bool match = false;
   while (!kib) {
-    const auto n = syscall(SYS_read, smaps, chunk, sizeof(chunk));
+    const ssize_t n = host.read(smaps, chunk, sizeof(chunk));
     if (n < 0 && errno == EINTR) {
       continue;
     }
@@ -6924,7 +6884,7 @@ static size_t host_mapping_page_size(uintptr_t address) {
       }
     }
   }
-  syscall(SYS_close, smaps);
+  host.close(smaps);
   if (!kib || kib > SIZE_MAX / 1024) {
     errno = EFAULT;
     return 0;
@@ -6944,8 +6904,9 @@ RJ_INTERPOSER_EXPORT void *mremap(void *old_address, size_t old_size, size_t new
     new_address = va_arg(ap, void *);
     va_end(ap);
   }
-  if (!InterposerContext::real().ready() || !InterposerContext::real().mremap) {
-    return raw_mremap_syscall(old_address, old_size, new_size, flags, new_address);
+  if (!InterposerContext::real().ready()) {
+    return early_host_call<decltype(&::mremap)>("mremap", MAP_FAILED, old_address, old_size,
+                                                new_size, flags, new_address);
   }
   if (!rj_owns_interposer_state()) {
     return InterposerContext::real().mremap(old_address, old_size, new_size, flags, new_address);
@@ -7001,8 +6962,8 @@ RJ_INTERPOSER_EXPORT void *mremap(void *old_address, size_t old_size, size_t new
 }
 
 RJ_INTERPOSER_EXPORT void *shmat(int shmid, const void *addr, int flags) noexcept {
-  if (!InterposerContext::real().ready() || !InterposerContext::real().shmat) {
-    return reinterpret_cast<void *>(syscall(SYS_shmat, shmid, addr, flags));
+  if (!InterposerContext::real().ready()) {
+    return early_host_call<decltype(&::shmat)>("shmat", MAP_FAILED, shmid, addr, flags);
   }
   if (!rj_owns_interposer_state()) {
     return InterposerContext::real().shmat(shmid, addr, flags);
@@ -7069,8 +7030,8 @@ RJ_INTERPOSER_EXPORT void *shmat(int shmid, const void *addr, int flags) noexcep
 }
 
 RJ_INTERPOSER_EXPORT int shmdt(const void *addr) noexcept {
-  if (!InterposerContext::real().ready() || !InterposerContext::real().shmdt) {
-    return static_cast<int>(syscall(SYS_shmdt, addr));
+  if (!InterposerContext::real().ready()) {
+    return early_host_call<decltype(&::shmdt)>("shmdt", -1, addr);
   }
   if (!rj_owns_interposer_state()) {
     return InterposerContext::real().shmdt(addr);
@@ -7079,8 +7040,8 @@ RJ_INTERPOSER_EXPORT int shmdt(const void *addr) noexcept {
 }
 
 RJ_INTERPOSER_EXPORT int munmap(void *addr, size_t length) {
-  if (!InterposerContext::real().ready() || !InterposerContext::real().munmap) {
-    return raw_munmap_syscall(addr, length);
+  if (!InterposerContext::real().ready()) {
+    return early_host_call<decltype(&::munmap)>("munmap", -1, addr, length);
   }
   if (!rj_owns_interposer_state()) {
     return InterposerContext::real().munmap(addr, length);

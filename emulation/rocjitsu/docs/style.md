@@ -175,6 +175,19 @@ See the [rj-cpu design](cpu-design.md) for the library backend rules.
 - Diagnostic sinks and runtime callbacks must not throw. Preserve ownership,
   cleanup, and the original failure when propagating results across threads.
 
+## Linux host calls
+
+Use named libc or POSIX functions for host operations. When rocjitsu
+intercepts a function, use the corresponding `LibcPassthrough` entry in
+driver code. Use `host_call` where the same code also runs without the
+preload library. Resolve optional functions before entering fork handlers or
+contended locks. Keep a fallback for supported hosts that lack a newer libc
+function.
+
+`HostLibcBoundaryTest` checks source, tests, and scripts for use of the
+generic system call entry point. Tests may use operation numbers to inject
+errors or observe a blocking wait.
+
 ## Host floating-point environment
 
 Production rocjitsu code assumes the host's default floating-point environment:

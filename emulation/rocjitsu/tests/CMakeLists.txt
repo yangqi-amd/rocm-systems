@@ -70,13 +70,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
     endif()
 
-    # A separate executable lets --wrap hide modern stat symbols without
+    # A separate executable lets --wrap hide newer libc symbols without
     # affecting any other test or the interposer's own symbol resolution.
     add_executable(
         libc_passthrough_test
         libc_passthrough_test.cpp
-        ../lib/rocjitsu/src/rocjitsu/kmd/linux/host_word_wait.cpp
         ../lib/rocjitsu/src/rocjitsu/kmd/linux/host_calls.cpp
+        ../lib/rocjitsu/src/rocjitsu/kmd/linux/host_process.cpp
+        ../lib/rocjitsu/src/rocjitsu/kmd/linux/host_word_wait.cpp
         ../lib/rocjitsu/src/rocjitsu/kmd/linux/libc_passthrough.cpp
     )
     target_include_directories(
@@ -85,11 +86,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
     target_link_libraries(
         libc_passthrough_test
-        PRIVATE GTest::gtest_main Threads::Threads ${CMAKE_DL_LIBS}
+        PRIVATE GTest::gtest Threads::Threads ${CMAKE_DL_LIBS}
     )
-    target_link_options(libc_passthrough_test PRIVATE "-Wl,--wrap=dlsym,--wrap=sem_init,--wrap=sem_destroy,--wrap=sem_post,--wrap=ppoll")
+    target_link_options(
+        libc_passthrough_test
+        PRIVATE "-Wl,--wrap=dlsym,--wrap=sem_init,--wrap=sem_destroy,--wrap=sem_post,--wrap=ppoll"
+    )
     rj_configure_target(libc_passthrough_test WARNINGS)
     add_test(NAME LibcPassthrough.NativeStat COMMAND libc_passthrough_test)
+    add_test(
+        NAME LibcPassthrough.MissingOptionalSymbols
+        COMMAND libc_passthrough_test --missing-optional-symbols
+    )
     # Force the old ABI only on hosts for which the resolver knows the
     # stat version even when the build headers omit _STAT_VER.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$")

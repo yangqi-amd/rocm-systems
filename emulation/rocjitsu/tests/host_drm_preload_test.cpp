@@ -9,7 +9,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace {
@@ -21,7 +20,8 @@ thread_local bool swapped = false;
 
 void *finish_mmap(void *mapped) {
   if (mapped != MAP_FAILED && swap_original >= 0) {
-    swapped = syscall(SYS_dup3, swap_replacement, swap_original, O_CLOEXEC) == swap_original;
+    static const auto next_dup3 = reinterpret_cast<decltype(&dup3)>(dlsym(RTLD_NEXT, "dup3"));
+    swapped = next_dup3(swap_replacement, swap_original, O_CLOEXEC) == swap_original;
     swap_original = -1;
   }
   return mapped;

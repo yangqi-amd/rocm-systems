@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 
+#include "rocjitsu/kmd/linux/host_process.h"
 #include "rocjitsu/kmd/linux/host_word_wait.h"
 #include "rocjitsu/kmd/linux/libc_passthrough.h"
 
@@ -21,6 +22,7 @@
 #include <thread>
 
 namespace {
+bool hide_optional_symbols = false;
 std::atomic<unsigned> openat_resolutions{0};
 
 struct WaitExit {
@@ -88,6 +90,13 @@ extern "C" void *__wrap_dlsym(void *handle, const char *name) {
   if (std::strcmp(name, "openat") == 0) {
     openat_resolutions.fetch_add(1, std::memory_order_relaxed);
   }
+  if (hide_optional_symbols) {
+    for (const char *symbol : {"pidfd_open", "close_range", "getdents64", "sem_clockwait"}) {
+      if (std::strcmp(name, symbol) == 0) {
+        return nullptr;
+      }
+    }
+  }
   if (std::getenv("RJ_TEST_LEGACY_STAT")) {
 #if defined(__GLIBC__) && defined(__x86_64__)
     if (std::strcmp(name, "realpath") == 0) {
@@ -103,6 +112,103 @@ extern "C" void *__wrap_dlsym(void *handle, const char *name) {
     }
   }
   return __real_dlsym(handle, name);
+}
+
+TEST(LibcPassthroughTest, OptionalFunctionsPreserveDescriptorDiscoveryAndDeadlines) {
+  auto &host = rocjitsu::libc_passthrough();
+  host.resolve();
+  ASSERT_TRUE(host.ready());
+  if (hide_optional_symbols) {
+    EXPECT_EQ(host.pidfd_open, nullptr);
+    EXPECT_EQ(host.close_range, nullptr);
+    EXPECT_EQ(host.getdents64, nullptr);
+    EXPECT_EQ(host.sem_clockwait, nullptr);
+    EXPECT_EQ(rocjitsu::host_pidfd_open(getpid(), 0), -1);
+    EXPECT_EQ(errno, ENOSYS);
+  }
+
+  const rocjitsu::UniqueDriverFd descriptor(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+  ASSERT_TRUE(descriptor);
+  static int selected;
+  selected = descriptor.get();
+  EXPECT_TRUE(rocjitsu::visit_open_descriptors([](int fd) {
+    if (fd == selected) {
+      selected = -1;
+    }
+    return true;
+  }));
+  EXPECT_EQ(selected, -1);
+
+  std::atomic<uint32_t> word{1};
+  timespec now{};
+  ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &now), 0);
+  EXPECT_EQ(rocjitsu::HostWordWait::wait_until(word, 0, &now), 0);
+  EXPECT_EQ(rocjitsu::HostWordWait::wait_until(word, 1, &now), ETIMEDOUT);
+}
+
+TEST(LibcPassthroughTest, PinnedProcessReportsExitBeforeAndAfterReaping) {
+  auto &host = rocjitsu::libc_passthrough();
+  host.resolve();
+  int pipe[2];
+  ASSERT_EQ(pipe2(pipe, O_CLOEXEC), 0);
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    close(pipe[1]);
+    char byte;
+    _exit(read(pipe[0], &byte, 1) == 0 ? 0 : 1);
+  }
+  close(pipe[0]);
+  rocjitsu::HostProcessMonitor monitor;
+  rocjitsu::UniqueDriverFd directory;
+  EXPECT_EQ(monitor.pin(child, &directory), 0);
+  EXPECT_TRUE(directory);
+  if (hide_optional_symbols) {
+    EXPECT_EQ(monitor.pidfd(), -1);
+  }
+  EXPECT_EQ(monitor.is_exited(), 0);
+  close(pipe[1]);
+  siginfo_t info{};
+  EXPECT_EQ(waitid(P_PID, child, &info, WEXITED | WNOWAIT), 0);
+  EXPECT_EQ(info.si_status, 0);
+  EXPECT_EQ(monitor.is_exited(), 1);
+  EXPECT_EQ(waitpid(child, nullptr, 0), child);
+  EXPECT_EQ(monitor.is_exited(), 1);
+}
+
+TEST(LibcPassthroughTest, ProcessPinRejectsIndividualThreadIds) {
+  rocjitsu::libc_passthrough().resolve();
+  std::thread worker([] {
+    char path[64]{};
+    ASSERT_GT(readlink("/proc/thread-self", path, sizeof(path) - 1), 0);
+    const char *slash = std::strrchr(path, '/');
+    ASSERT_NE(slash, nullptr);
+    const auto tid = static_cast<pid_t>(std::strtol(slash + 1, nullptr, 10));
+    ASSERT_GT(tid, 0);
+    ASSERT_NE(tid, getpid());
+    rocjitsu::HostProcessMonitor monitor;
+    EXPECT_LT(monitor.pin(tid), 0);
+  });
+  worker.join();
+}
+
+TEST(LibcPassthroughTest, FailedProcessPinPreservesIdentityAndError) {
+  auto &host = rocjitsu::libc_passthrough();
+  host.resolve();
+  rocjitsu::HostProcessMonitor monitor;
+  rocjitsu::UniqueDriverFd directory;
+  ASSERT_EQ(monitor.pin(getpid(), &directory), 0);
+  const int original = directory.get();
+  const auto saved = host.pidfd_open;
+  host.pidfd_open = [](pid_t, unsigned) {
+    errno = EPERM;
+    return -1;
+  };
+  const int result = monitor.pin(getpid(), &directory);
+  host.pidfd_open = saved;
+  EXPECT_EQ(result, -EPERM);
+  EXPECT_EQ(directory.get(), original);
+  EXPECT_EQ(monitor.is_exited(), 0);
 }
 
 TEST(LibcPassthroughTest, NotificationAfterRegistrationSurvivesUntilTheWait) {
@@ -341,4 +447,14 @@ TEST(LibcPassthroughTest, ConcurrentFirstUseResolvesOneCompleteTable) {
     worker.join();
   }
   EXPECT_EQ(openat_resolutions.load(), before + 1);
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--missing-optional-symbols") == 0) {
+    hide_optional_symbols = true;
+    --argc;
+    ++argv;
+  }
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
 }

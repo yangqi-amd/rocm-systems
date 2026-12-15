@@ -8,6 +8,7 @@
 #include "rocjitsu/kmd/linux/cwsr.h"
 #include "rocjitsu/kmd/linux/host_access_guard.h"
 #include "rocjitsu/kmd/linux/host_mapping_lock.h"
+#include "rocjitsu/kmd/linux/host_process.h"
 #include "rocjitsu/kmd/linux/host_signal_wait.h"
 #include "rocjitsu/kmd/linux/kfd_ioctl_utils.h"
 #include "rocjitsu/kmd/linux/kfd_topology.h"
@@ -64,17 +65,9 @@ RJ_DIAGNOSTIC_POP
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
-#endif
-#ifndef SYS_clone3
-#ifdef __NR_clone3
-#define SYS_clone3 __NR_clone3
-#else
-#define SYS_clone3 435
-#endif
 #endif
 #include <thread>
 #include <unistd.h>
@@ -169,22 +162,6 @@ acquire_alias_retirement_maintenance(std::span<const amdgpu::DeviceCacheDomain> 
   return amdgpu::DeviceCacheCoherence::acquire_cache_maintenance_group(
       domains, amdgpu::DeviceCacheOperation::WritebackInvalidate, resolve_writeback, emit_error);
 }
-
-#ifndef CLONE_ARGS_SIZE_VER0
-// Older build headers may lack clone_args even when the host supports clone3.
-// The original 64-byte ABI is sufficient for the flags and pidfd used below.
-struct clone_args {
-  __aligned_u64 flags;
-  __aligned_u64 pidfd;
-  __aligned_u64 child_tid;
-  __aligned_u64 parent_tid;
-  __aligned_u64 exit_signal;
-  __aligned_u64 stack;
-  __aligned_u64 stack_size;
-  __aligned_u64 tls;
-};
-static_assert(sizeof(clone_args) == 64);
-#endif
 
 bool vm_trace_enabled() {
   static const bool enabled = (std::getenv("RJ_VMEM_TRACE") != nullptr);
@@ -449,7 +426,7 @@ namespace {
 /// check and the store it authorises, and a replacement in between would land
 /// that store in whatever took the page's place.
 ///
-/// Held for the bare syscall and host dump advice alone. The driver's
+/// Held for the host mapping and dump advice alone. The driver's
 /// surrounding mapping work re-enters the memory model and takes its VMID
 /// lock, which an atomic already holds when it reaches this lock.
 void *safe_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
@@ -1141,14 +1118,12 @@ int reap_notification_writer(pid_t writer, int pidfd, int *status, bool defer_re
 /// @details File-status flags belong to the shared open-file description, so a
 /// competing holder can clear O_NONBLOCK after any defensive F_SETFL and make a
 /// write block. Perform the write in a disposable child and kill it at a bounded
-/// deadline instead. A raw clone with no exit signal keeps the internal child
+/// deadline instead. A clone with no exit signal keeps the internal child
 /// out of the application's SIGCHLD and ordinary waitpid(-1) contract.
 /// CLONE_UNTRACED also keeps it out of a debugger attached to the host process.
-/// Prefer clone3's atomic pidfd result, but fall back to the legacy clone syscall
-/// on older kernels and seccomp profiles; its CLONE_PIDFD form is atomic too, and
-/// a final no-pidfd form is bounded by nonblocking waitpid polling. The child
-/// executes only async-signal-safe operations; it never reaches inherited
-/// simulator state or locks.
+/// CLONE_PIDFD creates a process handle atomically. If unavailable, nonblocking
+/// waitpid polling bounds the delivery. The child inherits a private address
+/// space and only performs the write before returning through libc.
 ///
 /// KFD's userspace test debugger uses an O_RDWR FIFO and consumes one byte per
 /// wakeup. The synthetic primary KFD descriptor is an eventfd, whose ABI requires
@@ -1156,7 +1131,6 @@ int reap_notification_writer(pid_t writer, int pidfd, int *status, bool defer_re
 /// @returns Zero after a complete write, otherwise the negative errno (EIO for a
 /// short write, EAGAIN after the delivery deadline).
 int write_debug_notification(int fd, const std::function<void()> &before_write = {},
-                             std::optional<int> clone3_error_for_testing = std::nullopt,
                              std::optional<int> clone_pidfd_error_for_testing = std::nullopt,
                              bool defer_reap_for_testing = false) {
   struct stat descriptor_stat {};
@@ -1179,46 +1153,46 @@ int write_debug_notification(int fd, const std::function<void()> &before_write =
     return -mask_result;
   }
 
-  int raw_pidfd = -1;
-  clone_args clone{};
-  clone.flags = CLONE_PIDFD | CLONE_UNTRACED;
-  clone.pidfd = reinterpret_cast<uintptr_t>(&raw_pidfd);
-  pid_t writer = -1;
-  if (clone3_error_for_testing) {
-    errno = *clone3_error_for_testing;
-  } else {
-    writer = static_cast<pid_t>(::syscall(SYS_clone3, &clone, sizeof(clone)));
+  const auto &host = libc_passthrough();
+  void *stack = host_call(host.mmap, ::mmap, nullptr, kHostChildStackSize, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+  if (stack == MAP_FAILED) {
+    const int error = errno;
+    (void)::pthread_sigmask(SIG_SETMASK, &previous_signals, nullptr);
+    return -error;
   }
-  if (writer < 0 && (errno == ENOSYS || errno == EPERM)) {
-    raw_pidfd = -1;
-    if (clone_pidfd_error_for_testing) {
-      errno = *clone_pidfd_error_for_testing;
-    } else {
-      writer = static_cast<pid_t>(::syscall(SYS_clone, CLONE_PIDFD | CLONE_UNTRACED, nullptr,
-                                            &raw_pidfd, nullptr, nullptr));
-    }
-    if (writer < 0 && (errno == EINVAL || errno == EPERM)) {
-      raw_pidfd = -1;
-      writer = static_cast<pid_t>(
-          ::syscall(SYS_clone, CLONE_UNTRACED, nullptr, nullptr, nullptr, nullptr));
-    }
-  }
-  if (writer != 0) {
-    const int clone_error = errno;
-    static_cast<void>(::pthread_sigmask(SIG_SETMASK, &previous_signals, nullptr));
-    if (writer < 0) {
-      return -clone_error;
-    }
-  }
-  if (writer == 0) {
+  struct Notification {
+    decltype(LibcPassthrough::write) write;
+    int fd;
+    size_t size;
+  } notification{host.write, fd, write_size};
+  const auto deliver = +[](void *argument) {
+    const auto &message = *static_cast<Notification *>(argument);
     const uint64_t one = 1;
-    ssize_t written = 0;
+    ssize_t written;
     do {
-      written = libc_passthrough().write(fd, &one, write_size);
+      written = message.write(message.fd, &one, message.size);
     } while (written < 0 && errno == EINTR);
-    const int result = written == static_cast<ssize_t>(write_size) ? 0 : written < 0 ? errno : EIO;
-    static_cast<void>(::syscall(SYS_exit_group, result));
-    __builtin_unreachable();
+    return written == static_cast<ssize_t>(message.size) ? 0 : written < 0 ? errno : EIO;
+  };
+
+  int raw_pidfd = -1;
+  pid_t writer = -1;
+  if (clone_pidfd_error_for_testing) {
+    errno = *clone_pidfd_error_for_testing;
+  } else {
+    writer =
+        clone_host_process(deliver, stack, CLONE_PIDFD | CLONE_UNTRACED, &notification, &raw_pidfd);
+  }
+  if (writer < 0 && (errno == EINVAL || errno == EPERM)) {
+    raw_pidfd = -1;
+    writer = clone_host_process(deliver, stack, CLONE_UNTRACED, &notification);
+  }
+  const int clone_error = errno;
+  host_call(host.munmap, ::munmap, stack, kHostChildStackSize);
+  (void)::pthread_sigmask(SIG_SETMASK, &previous_signals, nullptr);
+  if (writer < 0) {
+    return -clone_error;
   }
 
   UniqueDriverFd pidfd(raw_pidfd);
@@ -1268,15 +1242,6 @@ void update_notification_claims(KfdProcess::DebugSession &session, uint64_t enab
   }
 }
 
-int pidfd_is_exited(int pidfd) {
-  pollfd pfd{pidfd, POLLIN, 0};
-  const int rc = ::poll(&pfd, 1, 0);
-  if (rc < 0) {
-    return -errno;
-  }
-  return rc == 1 && (pfd.revents & (POLLIN | POLLHUP)) ? 1 : 0;
-}
-
 int procfd_is_zombie(int procfd) {
   // Pin stat through the existing proc directory, never by a recycled PID.
   UniqueDriverFd stat_fd(libc_passthrough().openat(procfd, "stat", O_RDONLY | O_CLOEXEC, 0));
@@ -1286,83 +1251,26 @@ int procfd_is_zombie(int procfd) {
   return proc_stat_is_exited(stat_fd.get());
 }
 
-int pin_process_identity(pid_t pid, UniqueDriverFd &pidfd, UniqueDriverFd &procfd) {
-  const int raw_pidfd = host_pidfd_open(pid, 0);
-  if (raw_pidfd < 0) {
-    return errno == ESRCH ? -ESRCH : -errno;
-  }
-  pidfd = UniqueDriverFd(raw_pidfd);
-
-  const std::string proc_path = "/proc/" + std::to_string(pid);
-  const int raw_procfd =
-      libc_passthrough().openat(AT_FDCWD, proc_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-  if (raw_procfd < 0) {
-    const int open_error = errno;
-    const int exited = pidfd_is_exited(pidfd.get());
-    return exited == 1 ? -ESRCH : (exited < 0 ? exited : -open_error);
-  }
-  procfd = UniqueDriverFd(raw_procfd);
-
-  const int exited = pidfd_is_exited(pidfd.get());
-  return exited == 0 ? 0 : (exited == 1 ? -ESRCH : exited);
-}
-
-/// @brief Read TracerPid through a procfs directory pinned to the pidfd identity.
-int tracer_pid_of(const UniqueDriverFd &pidfd, const UniqueDriverFd &procfd,
+/// @brief Read TracerPid through the target's pinned procfs directory.
+int tracer_pid_of(const HostProcessMonitor &identity, const UniqueDriverFd &procfd,
                   const SimulatedKfd::DebugIdentityValidationHook &validation_hook,
                   pid_t &tracer_pid) {
-  int exited = pidfd_is_exited(pidfd.get());
+  int exited = identity.is_exited();
   if (exited != 0) {
     return exited == 1 ? -ESRCH : exited;
   }
 
-  UniqueDriverFd status_fd(
-      libc_passthrough().openat(procfd.get(), "status", O_RDONLY | O_CLOEXEC, 0));
-  if (status_fd.get() < 0) {
-    const int open_error = errno;
-    const int exited = pidfd_is_exited(pidfd.get());
-    return exited == 1 ? -ESRCH : (exited < 0 ? exited : -open_error);
+  const int result = proc_tracer_pid(procfd.get());
+  if (result < 0) {
+    exited = identity.is_exited();
+    return exited == 1 ? -ESRCH : (exited < 0 ? exited : result);
   }
-
-  std::string status;
-  char buffer[4096];
-  for (;;) {
-    const ssize_t count = libc_passthrough().read(status_fd.get(), buffer, sizeof(buffer));
-    if (count > 0) {
-      status.append(buffer, static_cast<size_t>(count));
-      continue;
-    }
-    if (count == 0) {
-      break;
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return -errno;
-  }
-
-  constexpr std::string_view kKey = "TracerPid:";
-  tracer_pid = 0;
-  size_t offset = 0;
-  while (offset < status.size()) {
-    const size_t end = status.find('\n', offset);
-    const std::string_view line(status.data() + offset,
-                                (end == std::string::npos ? status.size() : end) - offset);
-    if (line.substr(0, kKey.size()) == kKey) {
-      tracer_pid = static_cast<pid_t>(std::strtol(line.data() + kKey.size(), nullptr, 10));
-      break;
-    }
-    if (end == std::string::npos) {
-      break;
-    }
-    offset = end + 1;
-  }
-
+  tracer_pid = result;
   if (validation_hook) {
     validation_hook();
   }
 
-  exited = pidfd_is_exited(pidfd.get());
+  exited = identity.is_exited();
   return exited == 0 ? 0 : (exited == 1 ? -ESRCH : exited);
 }
 
@@ -3346,7 +3254,7 @@ void SimulatedKfd::reap_exited_debug_sessions(std::stop_token stop) {
     std::vector<std::pair<pid_t, std::shared_ptr<KfdProcess>>> released;
     std::vector<pid_t> retry_notifications;
     for (auto it = debug_sessions_.begin(); it != debug_sessions_.end();) {
-      if (pidfd_is_exited(it->second.debugger_pidfd.get()) == 1) {
+      if (it->second.debugger_identity.is_exited() == 1) {
         // The debugger is gone and will never ack; release any inferior
         // blocked in the RUNTIME_ENABLE handshake for it.
         cancel_runtime_handshake(it->first);
@@ -3355,7 +3263,7 @@ void SimulatedKfd::reap_exited_debug_sessions(std::stop_token stop) {
         // process that merely reused it.
         released.emplace_back(it->first, find_process_by_client_pid(it->first));
         it = debug_sessions_.erase(it);
-      } else if (pidfd_is_exited(it->second.target_pidfd.get()) == 1) {
+      } else if (it->second.target_identity.is_exited() == 1) {
         if (!it->second.target_exited) {
           if (auto target = find_process_by_client_pid(it->first)) {
             revoke_target_mem_routing(target->process_id());
@@ -4987,7 +4895,7 @@ int SimulatedKfd::close(uint32_t process_id) {
     {
       std::lock_guard<std::mutex> debug_lock(debug_sessions_mutex_);
       for (auto it = debug_sessions_.begin(); it != debug_sessions_.end();) {
-        if (pidfd_is_exited(it->second.debugger_pidfd.get()) == 1) {
+        if (it->second.debugger_identity.is_exited() == 1) {
           // The debugger is gone and will never ack; release any inferior
           // blocked in the RUNTIME_ENABLE handshake for it.
           cancel_runtime_handshake(it->first);
@@ -4996,7 +4904,7 @@ int SimulatedKfd::close(uint32_t process_id) {
           // process that merely reused it.
           released.emplace_back(it->first, find_process_by_client_pid(it->first));
           it = debug_sessions_.erase(it);
-        } else if (pidfd_is_exited(it->second.target_pidfd.get()) == 1) {
+        } else if (it->second.target_identity.is_exited() == 1) {
           if (auto target = find_process_by_client_pid(it->first)) {
             revoke_target_mem_routing(target->process_id());
           }
@@ -6586,7 +6494,7 @@ void SimulatedKfd::run_host_vma_replacement(std::span<const std::pair<uint64_t, 
     (void)bare_mapping_change();
     return;
   }
-  // SVM ioctls take op_mutex_ before alloc_mutex_. The bare syscall acquires
+  // SVM ioctls take op_mutex_ before alloc_mutex_. The mapping callback acquires
   // host_mapping_lock within these locks, then releases it before publication.
   std::lock_guard op_lock(proc->op_mutex_);
   std::lock_guard alloc_lock(proc->alloc_mutex_);
@@ -10653,7 +10561,6 @@ int SimulatedKfd::retry_debug_notifications(pid_t target_pid, bool invoke_result
   uint64_t process_mask = 0;
   std::vector<PendingEventClaim> process_claims;
   uint64_t session_generation = 0;
-  std::optional<int> clone3_error_for_testing;
   std::optional<int> clone_pidfd_error_for_testing;
   bool defer_reap_for_testing = false;
   std::function<void(bool)> result_hook;
@@ -10748,10 +10655,9 @@ int SimulatedKfd::retry_debug_notifications(pid_t target_pid, bool invoke_result
       // the event becomes visible. Serialize this bounded recovery write with
       // QUERY and session changes; it makes no new ownership claim and cannot
       // hide the committed event again. No CU or allocation lock is held.
-      const int result =
-          write_debug_notification(notifier.get(), {}, debug_notification_clone3_error_for_testing_,
-                                   debug_notification_clone_pidfd_error_for_testing_,
-                                   debug_notification_deferred_reap_for_testing_);
+      const int result = write_debug_notification(notifier.get(), {},
+                                                  debug_notification_clone_pidfd_error_for_testing_,
+                                                  debug_notification_deferred_reap_for_testing_);
       if (result != 0) {
         session->second.notification_retry_needed = true;
         debug_sessions_cv_.notify_one();
@@ -10768,7 +10674,6 @@ int SimulatedKfd::retry_debug_notifications(pid_t target_pid, bool invoke_result
       return 0;
     }
     session_generation = session->second.generation;
-    clone3_error_for_testing = debug_notification_clone3_error_for_testing_;
     clone_pidfd_error_for_testing = debug_notification_clone_pidfd_error_for_testing_;
     defer_reap_for_testing = debug_notification_deferred_reap_for_testing_;
     if (invoke_result_hook) {
@@ -10795,9 +10700,8 @@ int SimulatedKfd::retry_debug_notifications(pid_t target_pid, bool invoke_result
     }
   }
 
-  const int result =
-      write_debug_notification(notifier.get(), write_hook, clone3_error_for_testing,
-                               clone_pidfd_error_for_testing, defer_reap_for_testing);
+  const int result = write_debug_notification(
+      notifier.get(), write_hook, clone_pidfd_error_for_testing, defer_reap_for_testing);
   if (result_hook) {
     result_hook(result == 0);
   }
@@ -11213,7 +11117,6 @@ bool SimulatedKfd::notify_debug_event(const std::shared_ptr<KfdProcess> &proc, u
   bool subscribed = false;
   uint64_t session_generation = 0;
   uint64_t notification_claim_id = 0;
-  std::optional<int> clone3_error_for_testing;
   std::optional<int> clone_pidfd_error_for_testing;
   bool defer_reap_for_testing = false;
   bool notification_pending = false;
@@ -11229,7 +11132,6 @@ bool SimulatedKfd::notify_debug_event(const std::shared_ptr<KfdProcess> &proc, u
       return false;
     }
     session_generation = session->second.generation;
-    clone3_error_for_testing = debug_notification_clone3_error_for_testing_;
     clone_pidfd_error_for_testing = debug_notification_clone_pidfd_error_for_testing_;
     defer_reap_for_testing = debug_notification_deferred_reap_for_testing_;
     subscribed = (session->second.exception_enable_mask & exception_mask) != 0;
@@ -11270,8 +11172,8 @@ bool SimulatedKfd::notify_debug_event(const std::shared_ptr<KfdProcess> &proc, u
     return false;
   }
   const bool delivered =
-      write_debug_notification(notifier.get(), write_hook, clone3_error_for_testing,
-                               clone_pidfd_error_for_testing, defer_reap_for_testing) == 0;
+      write_debug_notification(notifier.get(), write_hook, clone_pidfd_error_for_testing,
+                               defer_reap_for_testing) == 0;
   if (result_hook) {
     result_hook(delivered);
   }
@@ -12750,11 +12652,11 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
     }
   }
   if (session_it != debug_sessions_.end()) {
-    const int target_exited = pidfd_is_exited(session_it->second.target_pidfd.get());
+    const int target_exited = session_it->second.target_identity.is_exited();
     if (target_exited < 0) {
       return target_exited;
     }
-    const int debugger_exited = pidfd_is_exited(session_it->second.debugger_pidfd.get());
+    const int debugger_exited = session_it->second.debugger_identity.is_exited();
     if (debugger_exited < 0) {
       return debugger_exited;
     }
@@ -12778,12 +12680,9 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
 
   // Non-ENABLE ops require an active debug session (kernel: EINVAL).
   if (args->op != KFD_IOC_DBG_TRAP_ENABLE && !enabled) {
-    UniqueDriverFd probe_pidfd;
+    HostProcessMonitor probe;
     UniqueDriverFd probe_procfd;
-    const int probe_result = pin_process_identity(target_pid, probe_pidfd, probe_procfd);
-    if (probe_result == -ESRCH) {
-      return -ESRCH;
-    }
+    const int probe_result = probe.pin(target_pid, &probe_procfd);
     if (probe_result != 0) {
       return probe_result;
     }
@@ -12795,31 +12694,31 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
   }
 
   // Pin the exact Linux task before consulting ptrace state. For an existing
-  // session, use the identity captured by ENABLE; otherwise capture both a
-  // pidfd and the matching procfs directory now. The pidfd liveness checks on
+  // session, use the identity captured by ENABLE. For a new session, pin
+  // the process and its matching procfs directory. Liveness checks on
   // both sides of the procfs read ensure a numeric-pid reuse can never authorize
   // a different task.
-  UniqueDriverFd new_target_pidfd;
+  HostProcessMonitor new_target_identity;
   UniqueDriverFd new_target_procfd;
-  UniqueDriverFd *target_pidfd;
-  UniqueDriverFd *target_procfd;
+  const HostProcessMonitor *target_identity;
+  const UniqueDriverFd *target_procfd;
   if (enabled) {
-    target_pidfd = &session_it->second.target_pidfd;
+    target_identity = &session_it->second.target_identity;
     target_procfd = &session_it->second.target_procfd;
   } else {
-    const int pin_result = pin_process_identity(target_pid, new_target_pidfd, new_target_procfd);
+    const int pin_result = new_target_identity.pin(target_pid, &new_target_procfd);
     if (pin_result != 0) {
       return pin_result;
     }
-    target_pidfd = &new_target_pidfd;
+    target_identity = &new_target_identity;
     target_procfd = &new_target_procfd;
   }
 
-  UniqueDriverFd new_debugger_pidfd;
+  HostProcessMonitor new_debugger_identity;
   UniqueDriverFd new_debugger_procfd;
   if (args->op == KFD_IOC_DBG_TRAP_ENABLE) {
     const int debugger_pin_result =
-        pin_process_identity(caller.client_pid(), new_debugger_pidfd, new_debugger_procfd);
+        new_debugger_identity.pin(caller.client_pid(), &new_debugger_procfd);
     if (debugger_pin_result != 0) {
       return debugger_pin_result;
     }
@@ -12830,8 +12729,8 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
   // ptrace_parent(target->lead_thread) == current in kfd_ioctl_set_debug_trap().
   if (!self_debug && args->op != KFD_IOC_DBG_TRAP_DISABLE) {
     pid_t tracer_pid = 0;
-    const int tracer_result =
-        tracer_pid_of(*target_pidfd, *target_procfd, debug_identity_validation_hook_, tracer_pid);
+    const int tracer_result = tracer_pid_of(*target_identity, *target_procfd,
+                                            debug_identity_validation_hook_, tracer_pid);
     if (tracer_result != 0) {
       if (tracer_result == -ESRCH && enabled) {
         debug_sessions_.erase(target_pid);
@@ -12863,7 +12762,7 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
   // The target may exit after authorization. Revalidate before performing or
   // committing an operation so a reused numeric pid cannot contribute live
   // KfdProcess state to the pinned session.
-  const int still_live = pidfd_is_exited(target_pidfd->get());
+  const int still_live = target_identity->is_exited();
   if (still_live != 0) {
     if (still_live == 1 && enabled) {
       debug_sessions_.erase(target_pid);
@@ -12871,7 +12770,7 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
     return still_live == 1 ? -ESRCH : still_live;
   }
   if (args->op == KFD_IOC_DBG_TRAP_ENABLE) {
-    const int debugger_still_live = pidfd_is_exited(new_debugger_pidfd.get());
+    const int debugger_still_live = new_debugger_identity.is_exited();
     if (debugger_still_live != 0) {
       return debugger_still_live == 1 ? -ESRCH : debugger_still_live;
     }
@@ -13009,11 +12908,11 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
 
     KfdProcess::DebugSession sess{};
     sess.generation = next_debug_session_generation_++;
-    sess.target_pidfd = std::move(new_target_pidfd);
+    sess.target_identity = std::move(new_target_identity);
     sess.target_procfd = std::move(new_target_procfd);
     sess.enabled = true;
     sess.debugger_pid = caller.client_pid();
-    sess.debugger_pidfd = std::move(new_debugger_pidfd);
+    sess.debugger_identity = std::move(new_debugger_identity);
     sess.dbg_fd = dbg_fd;
     sess.exception_enable_mask = args->enable.exception_mask;
 
@@ -13045,11 +12944,11 @@ int SimulatedKfd::debug_trap_ioctl(KfdProcess &caller, void *arg, int *target_me
     }
     args->enable.rinfo_size = sizeof(info);
 
-    const int target_commit_live = pidfd_is_exited(sess.target_pidfd.get());
+    const int target_commit_live = sess.target_identity.is_exited();
     if (target_commit_live != 0) {
       return target_commit_live == 1 ? -ESRCH : target_commit_live;
     }
-    const int debugger_commit_live = pidfd_is_exited(sess.debugger_pidfd.get());
+    const int debugger_commit_live = sess.debugger_identity.is_exited();
     if (debugger_commit_live != 0) {
       return debugger_commit_live == 1 ? -ESRCH : debugger_commit_live;
     }

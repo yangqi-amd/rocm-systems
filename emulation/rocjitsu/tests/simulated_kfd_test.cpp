@@ -1285,8 +1285,7 @@ TEST_F(SimulatedKfdTest, ImportedDmabufAliasesPreserveWholeTransactions) {
   ASSERT_EQ(vm.memory()->transaction_policy().bytes(), sizeof(Transaction));
   const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
   const size_t size = 2 * page;
-  util::UniqueHandle fd(
-      static_cast<int>(syscall(SYS_memfd_create, "rj-import-alias", MFD_CLOEXEC)));
+  util::UniqueHandle fd(::memfd_create("rj-import-alias", MFD_CLOEXEC));
   ASSERT_GE(fd.get(), 0);
   ASSERT_EQ(ftruncate(fd.get(), size), 0);
   auto unmap = [size](void *ptr) {
