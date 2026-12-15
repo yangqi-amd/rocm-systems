@@ -1832,6 +1832,15 @@ void AqlQueue::ExecutePM4(uint32_t* cmd_data, size_t cmd_size_b, hsa_fence_scope
 
   // Wait for the packet to be consumed.
   if (!in_signal) {
+    // AILIROCR-620 HANG PROBE - DO NOT MERGE. This loop is an unbounded (timeout=-1), actively
+    // polling wait. This investigation suspects it can spin forever if the queue this IB was
+    // submitted on has not actually been mapped/armed by the GPU's HWS yet (e.g. racing a
+    // SetPriority-induced unmap/remap on a brand-new queue, as PR 14437 does for the PC
+    // sampling queue). Bracket it so a CI hang shows exactly which thread is stuck here and
+    // since when, instead of only a 15-minute step timeout with no further information.
+    fprintf(stderr, "[AILIROCR620-PROBE] tid=%ld before unbounded ExecutePM4 wait, queue=%p\n",
+            (long)syscall(SYS_gettid), (void*)queue);
+    fflush(stderr);
     // hsa_signal_wait_scacquire may return spuriously, so loop until the value
     // actually satisfies the wait condition: LT with compare value 1.
     do {
@@ -1839,6 +1848,9 @@ void AqlQueue::ExecutePM4(uint32_t* cmd_data, size_t cmd_size_b, hsa_fence_scope
           local_signal, HSA_SIGNAL_CONDITION_LT, 1, (uint64_t)-1, HSA_WAIT_STATE_ACTIVE);
       if (ret < 1) break;
     } while (true);
+    fprintf(stderr, "[AILIROCR620-PROBE] tid=%ld unbounded ExecutePM4 wait returned, queue=%p\n",
+            (long)syscall(SYS_gettid), (void*)queue);
+    fflush(stderr);
     err = hsa_signal_destroy(local_signal);
     if (err != HSA_STATUS_SUCCESS) {
       assert(false && "hsa_signal_destroy failed");

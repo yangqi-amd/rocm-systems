@@ -58,6 +58,8 @@
 #include <utility>
 #include <iomanip>
 #include <cmath>
+#include <unistd.h>
+#include <sys/syscall.h>
 
 #include "core/inc/amd_aql_queue.h"
 #include "core/inc/amd_blit_kernel.h"
@@ -1121,6 +1123,16 @@ core::Blit* GpuAgent::CreateBlitKernel(core::Queue* queue) {
   return kernl;
 }
 
+// AILIROCR-620 HANG PROBE - temporary, timestamped, flushed diagnostic prints bracketing the
+// suspected race (queue create -> SetPriority-driven HWS remap -> immediate PM4 submit with an
+// unbounded wait). DO NOT MERGE: debug-only instrumentation for one CI experiment.
+static void Ailirocr620ProbeLog(const char* tag) {
+  uint64_t ns = rocr::os::TimeNanos();
+  fprintf(stderr, "[AILIROCR620-PROBE] t=%lluus tid=%ld %s\n",
+          (unsigned long long)(ns / 1000ull), (long)syscall(SYS_gettid), tag);
+  fflush(stderr);
+}
+
 void GpuAgent::ResetPcSamplingQueue() {
   // This queue is created on every agent PC sampling is configured on, including agents the
   // process never dispatches to. Such an agent does not need the utility queue that QueueCreate
@@ -1130,14 +1142,17 @@ void GpuAgent::ResetPcSamplingQueue() {
     creating_pc_sampling_queue = true;
     MAKE_SCOPE_GUARD([&]() { creating_pc_sampling_queue = prev; });
 
+    Ailirocr620ProbeLog("ResetPcSamplingQueue: before CreateInterceptibleQueue");
     auto queue = CreateInterceptibleQueue(false);
     if (queue == nullptr)
       throw AMD::hsa_exception(HSA_STATUS_ERROR_OUT_OF_RESOURCES,
                                "Internal queue creation failed.");
+    Ailirocr620ProbeLog("ResetPcSamplingQueue: queue created, before SetPriority(MAXIMUM)");
 
     if (queue->SetPriority(HSA::HSA_AMD_QUEUE_PRIORITY_MAXIMUM) != HSA_STATUS_SUCCESS)
       throw AMD::hsa_exception(HSA_STATUS_ERROR,
                                "Failed to increase queue priority for PC Sampling");
+    Ailirocr620ProbeLog("ResetPcSamplingQueue: SetPriority(MAXIMUM) returned");
     return queue;
   });
 }
@@ -1146,7 +1161,9 @@ void GpuAgent::ResetPcsBlit() {
   // Construct queues_[QueuePCSampling] first and arm the redirect only afterwards, so the
   // redirected dereference cannot re-enter the queue's own construction.
   pcs_blit_.reset([this]() {
+    Ailirocr620ProbeLog("ResetPcsBlit: before queues_[QueuePCSampling] dereference");
     core::Queue* pcs_queue = (*queues_[QueuePCSampling]).get();
+    Ailirocr620ProbeLog("ResetPcsBlit: queue dereferenced, before CreateBlitKernel");
 
     const bool prev = assembling_pc_sampling_blit;
     assembling_pc_sampling_blit = true;
@@ -1155,6 +1172,7 @@ void GpuAgent::ResetPcsBlit() {
     auto ret = CreateBlitKernel(pcs_queue);
     if (ret == nullptr)
       throw AMD::hsa_exception(HSA_STATUS_ERROR_OUT_OF_RESOURCES, "Blit creation failed.");
+    Ailirocr620ProbeLog("ResetPcsBlit: CreateBlitKernel returned");
     return ret;
   });
 }
@@ -4530,7 +4548,9 @@ void GpuAgent::InvalidateCodeCaches(void *ptr, size_t size) {
   if (on_pcs_queue) pcs_lock.lock();
 
   auto& inv_queue = on_pcs_queue ? queues_[QueuePCSampling] : queues_[QueueUtility];
+  if (on_pcs_queue) Ailirocr620ProbeLog("InvalidateCodeCaches: before ExecutePM4 on PCS queue");
   inv_queue->ExecutePM4(cache_inv, cache_inv_size_dw * sizeof(uint32_t));
+  if (on_pcs_queue) Ailirocr620ProbeLog("InvalidateCodeCaches: ExecutePM4 on PCS queue returned");
 }
 
 lazy_ptr<core::Blit>& GpuAgent::GetBlitObject(uint32_t engine_offset) {
