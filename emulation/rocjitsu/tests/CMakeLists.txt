@@ -1867,6 +1867,13 @@ if(ROCJITSU_ENABLE_VFIO)
 endif()
 
 add_test(
+    NAME HostLibcBoundaryTest
+    COMMAND
+        ${CMAKE_COMMAND} -DROCJITSU_SOURCE_DIR=${PROJECT_SOURCE_DIR} -P
+        ${CMAKE_CURRENT_SOURCE_DIR}/check_host_libc_calls.cmake
+)
+
+add_test(
     NAME CommandProcessorSdmaBoundaryTest
     COMMAND
         ${CMAKE_COMMAND} -DROCJITSU_SOURCE_DIR=${PROJECT_SOURCE_DIR} -P
