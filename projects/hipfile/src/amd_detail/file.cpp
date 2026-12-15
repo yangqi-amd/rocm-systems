@@ -10,42 +10,78 @@
 #include "passkey.h"
 #include "sys.h"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <fcntl.h>
 #include <format>
-#include <utility>
+#include <linux/stat.h>
+#include <span>
 #include <string>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <syslog.h>
 #include <system_error>
+#include <tuple>
+#include <utility>
 
 using namespace std;
 
 namespace hipFile {
 
-// Get the file's statx(2) information, and reject anything that isn't a
-// regular file or a block device. The UnregisteredFile constructor reopens
-// the file through /proc/self/fd, so this has to run first: opening a FIFO
-// can block forever, opening a device node runs its driver's open handler,
-// and opening a socket fails.
-static struct statx
-statxRegularOrBlock(int fd)
-{
-    auto stx = Context<Sys>::get()->statx(fd, "", AT_EMPTY_PATH,
-#if defined(STATX_DIOALIGN)
-                                          STATX_TYPE | STATX_MODE | STATX_DIOALIGN
-#else
-                                          STATX_TYPE | STATX_MODE
-#endif
-    );
+namespace {
 
-    const bool supported{(stx.stx_mask & STATX_TYPE) && (S_ISREG(stx.stx_mode) || S_ISBLK(stx.stx_mode))};
-    if (!supported) {
-        throw InvalidFileType();
+    struct DioAlignments {
+        uint32_t stx_dio_mem_align;
+        uint32_t stx_dio_offset_align;
+    };
+
+    // Value of STATX_DIOALIGN, introduced in Linux 6.1.
+    constexpr unsigned int statxDioAlign{0x2000};
+    // Offset of uint32_t stx_dio_mem_align in struct stat, which is immediately followed by
+    // uint32_t stx_dio_offset_align. Both members were introduced in Linux 6.1.
+    constexpr size_t dioAlignmentOffset{0x98};
+#ifdef STATX_DIOALIGN
+    static_assert(statxDioAlign == STATX_DIOALIGN);
+    static_assert(dioAlignmentOffset == offsetof(struct statx, stx_dio_mem_align));
+    static_assert(dioAlignmentOffset + sizeof(uint32_t) == offsetof(struct statx, stx_dio_offset_align));
+#endif
+
+    /// @internal Get memory and file-offset alignment from statx, falling back
+    /// to 4KiB alignment if alignment not available.
+    DioAlignments directIoAlignment(const struct statx &stx) noexcept
+    {
+        if ((stx.stx_mask & statxDioAlign) == 0) {
+            constexpr uint32_t defaultAlignment{4096};
+            return {defaultAlignment, defaultAlignment};
+        }
+
+        const auto    bytes = std::as_bytes(std::span<const struct statx, 1>{&stx, 1});
+        DioAlignments alignments{};
+        std::ranges::copy(bytes.subspan<dioAlignmentOffset, sizeof(alignments)>(),
+                          std::as_writable_bytes(std::span<DioAlignments, 1>{&alignments, 1}).begin());
+        return alignments;
     }
 
-    return stx;
+    // Get the file's statx(2) information, and reject anything that isn't a
+    // regular file or a block device. The UnregisteredFile constructor reopens
+    // the file through /proc/self/fd, so this has to run first: opening a FIFO
+    // can block forever, opening a device node runs its driver's open handler,
+    // and opening a socket fails.
+    struct statx statxRegularOrBlock(int fd)
+    {
+        auto stx = Context<Sys>::get()->statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_MODE | statxDioAlign);
+
+        const bool supported{(stx.stx_mask & STATX_TYPE) && (S_ISREG(stx.stx_mode) || S_ISBLK(stx.stx_mode))};
+        if (!supported) {
+            throw InvalidFileType();
+        }
+
+        return stx;
+    }
+
 }
 
 // Get the file's status flags, and reject O_APPEND whatever the access mode.
@@ -67,14 +103,12 @@ statusFlagsWithoutAppend(int fd)
 UnregisteredFile::UnregisteredFile(int fd)
     : client_fd(FileDescriptor::make_unmanaged(fd)), buffered_fd{}, unbuffered_fd{},
       stx{statxRegularOrBlock(fd)}, flags{statusFlagsWithoutAppend(fd)},
-      mountinfo{Context<LibMountHelper>::get()->getMountInfo(makedev(stx.stx_dev_major, stx.stx_dev_minor))},
-#if defined(STATX_DIOALIGN)
-      m_dio_mem_align{stx.stx_mask & STATX_DIOALIGN ? stx.stx_dio_mem_align : 4096},
-      m_dio_offset_align{stx.stx_mask & STATX_DIOALIGN ? stx.stx_dio_offset_align : 4096}
-#else
-      m_dio_mem_align{4096}, m_dio_offset_align{4096}
-#endif
+      mountinfo{Context<LibMountHelper>::get()->getMountInfo(makedev(stx.stx_dev_major, stx.stx_dev_minor))}
 {
+    DioAlignments alignments = directIoAlignment(stx);
+    m_dio_mem_align          = alignments.stx_dio_mem_align;
+    m_dio_offset_align       = alignments.stx_dio_offset_align;
+
     const std::string path{std::format("/proc/self/fd/{}", fd)};
 
     if (flags & O_DIRECT) {

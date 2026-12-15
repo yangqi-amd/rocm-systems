@@ -37,6 +37,7 @@
 
 ### Fixed
 
+* hipFile built with Linux headers prior to 6.1 will now use the direct I/O alignments, if returned by statx on the running kernel. This allows Fastpath transfers with offsets or sizes smaller than 4096 bytes when the file supports them.
 * `hipFileReadAsync()`, `hipFileWriteAsync()`, `hipFileStreamRegister()`, and `hipFileStreamDeregister()` no longer crash when given `hipStreamLegacy`. hipFile now treats it as the default stream, like a null stream handle and `hipStreamPerThread`: asynchronous I/O on it runs synchronously, and registering or deregistering it does nothing and returns success.
 * `hipFileRead()`, `hipFileWrite()`, and the asynchronous and batch I/O APIs now fall back to the compatibility path when the amdgpu kernel driver doesn't support AIS (for example, the inbox Linux driver). Previously, they failed with `ENOTTY` ("Inappropriate ioctl for device") or an unrelated error code.
 * `hipFileRead()` and `hipFileWrite()` now return `-hipFileHipDriverError` when a HIP Runtime call fails. Use `hipGetLastError()` or `hipPeekAtLastError()` to retrieve the `hipError_t`. Previously, they returned the negated `hipError_t` (for example, `-999` for `hipErrorUnknown`), which isn't a documented return value.

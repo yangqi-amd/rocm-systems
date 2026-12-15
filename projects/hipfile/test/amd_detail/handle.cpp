@@ -14,7 +14,11 @@
 #include "mountinfo.h"
 #include "state.h"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <fcntl.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -22,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <sys/eventfd.h>
 #include <system_error>
@@ -43,6 +48,9 @@ regular_file_statx()
     stxbuf.stx_mode = S_IFREG;
     return stxbuf;
 }
+
+// Value of STATX_DIOALIGN, introduced in Linux 6.1.
+static constexpr unsigned int statxDioAlign{0x2000};
 
 struct ExpectUnregisteredFile;
 
@@ -109,7 +117,9 @@ struct ExpectUnregisteredFileBuilder {
 struct ExpectUnregisteredFile {
     ExpectUnregisteredFile(const ExpectUnregisteredFileBuilder &builder)
     {
-        EXPECT_CALL(builder.m_msys, statx).WillOnce(Return(builder.m_statx.value_or(regular_file_statx())));
+        EXPECT_CALL(builder.m_msys,
+                    statx(_, StrEq(""), AT_EMPTY_PATH, STATX_TYPE | STATX_MODE | statxDioAlign))
+            .WillOnce(Return(builder.m_statx.value_or(regular_file_statx())));
 
         if (builder.m_fd_flags) {
             EXPECT_CALL(builder.m_msys, fcntl(_, F_GETFL, 0)).WillOnce(Return(builder.m_fd_flags.value()));
@@ -172,17 +182,16 @@ TEST_F(HipFileHandle, register_handle_internal_linux_fd)
 
 TEST_F(HipFileHandle, file_initialization)
 {
-    int          fd{0x12345678};
-    int          fd_flags{~(O_DIRECT | O_APPEND)}; // All flags, except O_DIRECT and O_APPEND, set
-    struct statx stxbuf {};
-#if defined(STATX_DIOALIGN)
-    stxbuf.stx_mask             = STATX_TYPE | STATX_MODE | STATX_DIOALIGN;
-    stxbuf.stx_dio_mem_align    = 4;
-    stxbuf.stx_dio_offset_align = 512;
-#else
-    stxbuf.stx_mask = STATX_TYPE | STATX_MODE;
-#endif
-    stxbuf.stx_mode = S_IFREG;
+    constexpr int fd{0x12345678};
+    constexpr int fd_flags{~(O_DIRECT | O_APPEND)}; // All flags, except O_DIRECT and O_APPEND, set
+    auto          stxbuf = regular_file_statx();
+    stxbuf.stx_mask |= statxDioAlign;
+    // Emulate the kernel filling the two UAPI fields even if the build headers lack their names.
+    constexpr size_t                  alignment_offset{0x98};
+    constexpr std::array<uint32_t, 2> alignment{4, 512};
+    const auto                        bytes = std::as_writable_bytes(std::span<struct statx, 1>{&stxbuf, 1});
+    std::ranges::copy(std::as_bytes(std::span{alignment}),
+                      bytes.subspan<alignment_offset, sizeof(alignment)>().begin());
 
     // In this test, the registered file is destroyed _after_ the mocks are
     // destroyed. Use an eventfd so that when FileDescriptor calls close, it
@@ -207,13 +216,8 @@ TEST_F(HipFileHandle, file_initialization)
     EXPECT_EQ(fd, file->clientFd());
     EXPECT_EQ(fd, file->bufferedFd());
     EXPECT_EQ(open_fd, file->unbufferedFd());
-#if defined(STATX_DIOALIGN)
-    EXPECT_EQ(file->dioMemAlign(), stxbuf.stx_dio_mem_align);
-    EXPECT_EQ(file->dioOffsetAlign(), stxbuf.stx_dio_offset_align);
-#else
-    EXPECT_EQ(file->dioMemAlign(), 4096);
-    EXPECT_EQ(file->dioOffsetAlign(), 4096);
-#endif
+    EXPECT_EQ(file->dioMemAlign(), alignment.front());
+    EXPECT_EQ(file->dioOffsetAlign(), alignment.back());
     EXPECT_FALSE(file->isBlockDevice());
     EXPECT_TRUE(file->isRegularFile());
     EXPECT_TRUE(file->onExt4Ordered());
@@ -685,6 +689,19 @@ TEST_F(HipFileHandle, UnregisteredFileDioOffsetAlignMatchesStatxDioOffsetAlign)
     EXPECT_CALL(msys, close(open_fd));
 }
 #endif
+
+TEST_F(HipFileHandle, UnregisteredFilePreservesZeroAlignmentsReportedByStatx)
+{
+    auto stxbuf = regular_file_statx();
+    stxbuf.stx_mask |= statxDioAlign;
+    constexpr int client_fd{777777};
+    constexpr int open_fd{888888};
+    ExpectUnregisteredFileBuilder(msys, mlibmounthelper).statx(stxbuf).open_fd(open_fd).build();
+    const UnregisteredFile uf{client_fd};
+    EXPECT_EQ(uf.m_dio_mem_align, 0);
+    EXPECT_EQ(uf.m_dio_offset_align, 0);
+    EXPECT_CALL(msys, close(open_fd));
+}
 
 TEST_F(HipFileHandle, UnregisteredFileDioMemAlignIsPageSizeIfStatxDoesntHaveDioAlign)
 {
