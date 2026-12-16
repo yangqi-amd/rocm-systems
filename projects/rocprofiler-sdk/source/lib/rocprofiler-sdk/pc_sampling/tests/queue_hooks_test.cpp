@@ -140,7 +140,7 @@ TEST(pc_sampling_queue_hooks, exit_hook_marked_packet_with_null_session_is_noop)
 }
 
 #if ROCPROFILER_SDK_HSA_PC_SAMPLING > 0
-TEST(pc_sampling_queue_hooks, ring_reuse_flushes_only_when_samples_may_be_pending)
+TEST(pc_sampling_queue_hooks, ring_reuse_skips_flush_only_before_first_start)
 {
     namespace pcs        = rocprofiler::pc_sampling;
     auto agent           = rocprofiler_agent_t{};
@@ -176,15 +176,13 @@ TEST(pc_sampling_queue_hooks, ring_reuse_flushes_only_when_samples_may_be_pendin
             return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         return HSA_STATUS_SUCCESS;
     };
-    static int  flushes               = 0;
-    static auto result                = HSA_STATUS_SUCCESS;
+    static int flushes                = 0;
     flushes                           = 0;
-    result                            = HSA_STATUS_SUCCESS;
     sampling.hsa_ven_amd_pcs_start_fn = [](hsa_ven_amd_pcs_t) { return HSA_STATUS_SUCCESS; };
     sampling.hsa_ven_amd_pcs_stop_fn  = sampling.hsa_ven_amd_pcs_start_fn;
     sampling.hsa_ven_amd_pcs_flush_fn = [](hsa_ven_amd_pcs_t) {
         ++flushes;
-        return result;
+        return HSA_STATUS_SUCCESS;
     };
 
     auto queue    = hsa_queue_t{};
@@ -201,18 +199,13 @@ TEST(pc_sampling_queue_hooks, ring_reuse_flushes_only_when_samples_may_be_pendin
     EXPECT_EQ(flushes, 1);
     pcs::hsa::pc_sampling_service_stop(&service);
     EXPECT_EQ(flushes, 2);  // Explicit drain.
-    dispatch(192);
+    dispatch(192);          // Stopping does not disable collision handling.
+    EXPECT_EQ(flushes, 3);
     dispatch(193);
-    EXPECT_EQ(flushes, 2);
+    EXPECT_EQ(flushes, 3);  // A fresh slot still needs no flush.
     pcs::hsa::pc_sampling_service_start(&service);
     dispatch(257);
-    EXPECT_EQ(flushes, 3);
-    result = HSA_STATUS_ERROR;
-    pcs::hsa::pc_sampling_service_stop(&service);
     EXPECT_EQ(flushes, 4);
-    result = HSA_STATUS_SUCCESS;
-    dispatch(321);  // Failed drain: buffered samples may still need the old mapping.
-    EXPECT_EQ(flushes, 5);
 }
 
 TEST(pc_sampling_queue_hooks, dispatch_provenance_controls_reference_retirement)

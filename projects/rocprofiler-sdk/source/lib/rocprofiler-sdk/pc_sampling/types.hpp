@@ -38,7 +38,6 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 
 namespace rocprofiler
 {
@@ -58,9 +57,8 @@ struct PCSAgentSession
     std::optional<hsa_agent_t> hsa_agent = std::nullopt;
 #if ROCPROFILER_SDK_HSA_PC_SAMPLING > 0
     hsa_ven_amd_pcs_t hsa_pc_sampling = {};
-    // Serialize ROCr transitions so a stop cannot mark a restarted session drained.
-    std::mutex        start_stop_mutex;
-    std::atomic<bool> may_have_samples{false};
+    // Set before the first ROCr start attempt and never cleared.
+    std::atomic<bool> sampling_ever_started{false};
 #endif
     // ioctl relevant information
     uint32_t ioctl_pcs_id = 0;

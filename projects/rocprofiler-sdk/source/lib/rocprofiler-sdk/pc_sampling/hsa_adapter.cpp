@@ -114,9 +114,9 @@ amd_intercept_marker_handler_callback(const struct amd_aql_intercept_marker_s* p
     dispatch_pkt.dispatch_id    = packet->user_data[2];
 
     auto* parser = pcs_session->parser.get();
-    // Reusing a ring slot only requires a flush if samples can still reference its old
-    // dispatch. Always register the new dispatch: sampling can start mid-kernel.
-    if(pcs_session->may_have_samples.load() && parser->shouldFlipRocrBuffer(dispatch_pkt))
+    // No samples can reference a reused slot before the first start attempt.
+    // Always track dispatches so sampling can start mid-kernel.
+    if(pcs_session->sampling_ever_started.load() && parser->shouldFlipRocrBuffer(dispatch_pkt))
     {
         rocprofiler::hsa::get_table().pc_sampling_ext_->hsa_ven_amd_pcs_flush_fn(
             pcs_session->hsa_pc_sampling);
@@ -270,8 +270,7 @@ pc_sampling_service_start(context::pc_sampling_service* service)
         if(!agent_session->hsa_agent.has_value()) continue;
 
         // Enable collision checks before ROCr can produce the first sample.
-        std::lock_guard<std::mutex> lock{agent_session->start_stop_mutex};
-        agent_session->may_have_samples.store(true);
+        agent_session->sampling_ever_started.store(true);
         if(pc_sampling_table_->hsa_ven_amd_pcs_start_fn(agent_session->hsa_pc_sampling) !=
            HSA_STATUS_SUCCESS)
         {
@@ -294,7 +293,6 @@ pc_sampling_service_stop(context::pc_sampling_service* service)
         // Please check `pc_sampling_service_finish_configuration` for more information.
         if(!agent_session->hsa_agent.has_value()) continue;
 
-        std::lock_guard<std::mutex> lock{agent_session->start_stop_mutex};
         if(pc_sampling_table_->hsa_ven_amd_pcs_stop_fn(agent_session->hsa_pc_sampling) !=
            HSA_STATUS_SUCCESS)
         {
@@ -307,9 +305,8 @@ pc_sampling_service_stop(context::pc_sampling_service* service)
             continue;
         };
 
-        // The service is already disabled, but old samples may still be buffered.
-        if(flush_internal_agent_buffers(agent_session.get()) == ROCPROFILER_STATUS_SUCCESS)
-            agent_session->may_have_samples.store(false);
+        // Flush internal PC sampling buffers (ROCr + 2nd level trap handler buffers)
+        flush_internal_agent_buffers(agent_session.get());
     }
 }
 
@@ -382,10 +379,16 @@ flush_internal_agent_buffers(const PCSAgentSession* agent_session)
 
     auto hsa_pcs_handle = agent_session->hsa_pc_sampling;
     // Explicitly flush ROCr's buffers and sync completed CIDs.
-    auto status = HSA_STATUS_ERROR;
-    agent_session->cid_manager->manage_cids_explicit(
-        [&]() { status = pc_sampling_table_->hsa_ven_amd_pcs_flush_fn(hsa_pcs_handle); });
-    return (status == HSA_STATUS_SUCCESS) ? ROCPROFILER_STATUS_SUCCESS : ROCPROFILER_STATUS_ERROR;
+    agent_session->cid_manager->manage_cids_explicit([=]() {
+        // TODO: investigate whether the ROCr should maintain an extra buffer
+        // beyond the 2nd level trap handler buffers.
+        if(pc_sampling_table_->hsa_ven_amd_pcs_flush_fn(hsa_pcs_handle) != HSA_STATUS_SUCCESS)
+        {
+            // TODO: Think if it is possible to recover from this error.
+            std::runtime_error("Fail to flush ROCr's buffer explicitly");
+        }
+    });
+    return ROCPROFILER_STATUS_SUCCESS;
 }
 }  // namespace hsa
 }  // namespace pc_sampling
