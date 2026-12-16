@@ -2232,6 +2232,7 @@ add_executable(
     race-detector/race_detector_lds_history_test.cpp
     race-detector/race_detector_tests.cpp
     race-detector/interval_set_tests.cpp
+    race-detector/lds_flush_tests.cpp
     big_int_test.cpp
     data_types_test.cpp
     drm_info_layout_test.cpp
