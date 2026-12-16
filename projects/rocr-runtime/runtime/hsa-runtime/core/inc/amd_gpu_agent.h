@@ -493,6 +493,15 @@ class GpuAgent : public GpuAgentInt {
   /// @brief This GPU's memory is reached over PCIe, so stores to it pass through HDP and need
   /// a flush.
   __forceinline bool PcieStoresNeedFlush() const { return !xgmi_cpu_gpu_; }
+  /// @brief Flushes this GPU's HDP write buffer so every earlier host store reached over
+  /// PCIe lands before any later doorbell store. Callers gate this on PcieStoresNeedFlush();
+  /// a no-op when the MMIO remap is unavailable.
+  __forceinline void FlushHdp() const {
+    if (HDP_flush_.HDP_MEM_FLUSH_CNTL == nullptr) return;
+    store_fence();
+    *const_cast<volatile uint32_t*>(HDP_flush_.HDP_MEM_FLUSH_CNTL) = 1;
+    store_fence();
+  }
   /// @brief Host atomics on this GPU's memory are atomic with respect to the GPU.
   __forceinline bool HostAtomicsSupported() const { return xgmi_cpu_gpu_; }
   /// @brief The CP firmware consumes completion signal handle hints.
