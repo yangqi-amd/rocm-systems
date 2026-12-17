@@ -526,7 +526,7 @@ class HIPAllocatorVMMFabric : public HIPAllocator {
 class HIPHostAllocator : public MemoryAllocator {
  public:
   HIPHostAllocator()
-      : MemoryAllocator(hipHostMalloc, hipFree, hipHostMallocCoherent) {}
+      : MemoryAllocator(hipHostMalloc, hipHostFree, hipHostMallocCoherent) {}
 };
 
 class PosixAligned64Allocator : public MemoryAllocator {
