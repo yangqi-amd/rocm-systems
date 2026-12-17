@@ -5,7 +5,7 @@
   "block": {
     "name": "SQ",
     "__implementation_aqlprofile:block_id": 6,
-    "counter_count": 16,
+    "counter_count": 8,
     "dimensions": [
       {
         "position": 0,

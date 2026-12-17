@@ -35,7 +35,8 @@ protected:
         ASSERT_EQ(::setenv(ip_discovery_path_env, fixture_path.c_str(), 1), 0);
     }
 
-    static constexpr const char* ip_discovery_path_env = "AQLPROFILE_CUSTOM_IP_DISCOVERY_PATH";
+    static constexpr const char* ip_discovery_path_env =
+        "AQLPROFILE_INTERNAL_CUSTOM_IP_DISCOVERY_PATH";
     static constexpr const char* fixture_root_path_env = "AQLPROFILE_PACKET_FIXTURE_PATH";
     static constexpr const char* packet_dump_path_env  = "AQLPROFILE_PACKET_DUMP_PATH";
 

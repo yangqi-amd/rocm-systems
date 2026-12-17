@@ -44,7 +44,7 @@ namespace fs = std::filesystem;
 
 namespace
 {
-constexpr auto ip_discovery_path_env = "AQLPROFILE_CUSTOM_IP_DISCOVERY_PATH";
+constexpr auto ip_discovery_path_env = "AQLPROFILE_INTERNAL_CUSTOM_IP_DISCOVERY_PATH";
 
 /**
  * @brief Reads a single integer (decimal or hexadecimal) from a sysfs file.
@@ -253,7 +253,7 @@ use_custom_ip_discovery_path()
  *                            or if no IP instances are found.
  *
  * @details
- * - Uses `AQLPROFILE_CUSTOM_IP_DISCOVERY_PATH` as the PCI device directory when it is set.
+ * - Uses `AQLPROFILE_INTERNAL_CUSTOM_IP_DISCOVERY_PATH` as the PCI device directory when it is set.
  * - Otherwise, constructs the sysfs path for the PCI device using the domain and BDF values.
  * - Iterates over the dies in the selected directory.
  * - For each die, iterates over the IP directories and calls `parse_ip_instances` to parse

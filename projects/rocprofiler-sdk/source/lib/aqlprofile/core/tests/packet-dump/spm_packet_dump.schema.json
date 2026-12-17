@@ -34,7 +34,8 @@
       "required": [
         "AQLPROFILE_SPM_OVERRIDE_AGENT_CHECK",
         "AQLPROFILE_SPM_ENABLE_SQ_32BIT",
-        "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE"
+        "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE",
+        "AQLPROFILE_SPM_EMIT_WAIT_BEFORE_STOP"
       ],
       "properties": {
         "AQLPROFILE_SPM_OVERRIDE_AGENT_CHECK": {
@@ -53,6 +54,13 @@
         },
         "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE": {
           "description": "Value seen by AQLProfile. On gfx11 and later, overrides whether 16-bit SQ SPM counters may use the even lanes: a value starting with 0 forbids it, any other non-empty value allows it, and an empty value keeps the default (forbidden on gfx12). null means the variable was unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "AQLPROFILE_SPM_EMIT_WAIT_BEFORE_STOP": {
+          "description": "Value seen by AQLProfile. Unset or true, START and STOP add a begin and ready handshake through the control buffer and STOP waits on it; a false value (an all-zero number, or off, false, no, n or f in any case) leaves it out. null means the variable was unset.",
           "type": [
             "string",
             "null"
@@ -313,10 +321,11 @@
       "properties": {
         "id": {
           "type": "string",
-          "description": "Allocation role inferred from use: command receives the PM4 copies, and output is every other allocation. The descriptor lies inside an output allocation.",
+          "description": "Allocation role inferred from use: command receives the PM4 copies, output holds the descriptor, and control is the per-XCC buffer that START and STOP write timestamps and signals into.",
           "enum": [
             "output",
-            "command"
+            "command",
+            "control"
           ]
         },
         "observed_call_index": {
@@ -667,12 +676,12 @@
       ],
       "properties": {
         "allocations": {
-          "description": "Output and command allocations requested by AQLProfile.",
+          "description": "Output, control and command allocations requested by AQLProfile.",
           "oneOf": [
             {
               "type": "array",
-              "minItems": 2,
-              "maxItems": 2,
+              "minItems": 3,
+              "maxItems": 3,
               "items": {
                 "$ref": "#/$defs/allocation"
               }

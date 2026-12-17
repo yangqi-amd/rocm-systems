@@ -6,7 +6,8 @@
     "environment": {
       "AQLPROFILE_SPM_OVERRIDE_AGENT_CHECK": "1",
       "AQLPROFILE_SPM_ENABLE_SQ_32BIT": null,
-      "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE": null
+      "AQLPROFILE_SPM_ENABLE_SQ_EVEN_LANE": null,
+      "AQLPROFILE_SPM_EMIT_WAIT_BEFORE_STOP": null
     }
   },
   "configurations": [
