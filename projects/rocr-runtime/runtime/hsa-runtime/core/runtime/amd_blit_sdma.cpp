@@ -1174,8 +1174,8 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitEpilogue(
 
 template <bool useGCR, bool scopeFields>
 bool BlitSdma<useGCR, scopeFields>::FanOutEpilogueRequired(
-    const core::Signal& out_signal) const {
-  return useGCR || agent_->profiling_enabled() ||
+    const core::Signal& out_signal, bool profiling) const {
+  return useGCR || profiling ||
          out_signal.signal_.event_mailbox_ptr != 0;
 }
 
@@ -1192,10 +1192,14 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitFusedCoordinator(
     const std::vector<size_t>& sizes_a,
     const std::vector<size_t>& sizes_b,
     bool indirect_src, bool indirect_dst,
-    const std::vector<core::Signal*>& body_deps) {
+    const std::vector<core::Signal*>& body_deps,
+    bool profiling) {
 
   const size_t num_entries = dsts.size();
-  const bool profiling_enabled = agent_->profiling_enabled();
+  // Taken from the caller's single profiling_enabled() snapshot for this fan-out
+  // operation, not re-read here, so this agrees with the caller's own
+  // need_prologue/need_rendezvous decisions even if profiling is toggled mid-call.
+  const bool profiling_enabled = profiling;
   const bool need_prologue = prologue_signal != nullptr;
   const bool is_swap = (op == HSA_AMD_MEMORY_COPY_OP_LINEAR_SWAP);
   const bool is_indirect = (indirect_src || indirect_dst);
@@ -1241,7 +1245,10 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitFusedCoordinator(
   if (dep_signals_value.alloc_failed()) return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
 
   if (need_prologue) {
-    const bool emit_deps = profiling_enabled;
+    // The caller made this prologue the bodies' only dependency gate (body_deps
+    // holds only prologue_signal, never dep_signals, on the fused path), so the
+    // deps must always be polled here; only the timestamp stays profiling-gated.
+    const bool emit_deps = true;
     if (emit_deps) {
       for (size_t i = 0; i < dep_signals.size(); ++i) {
         dep_signals_value[i] = dep_signals[i]->LoadRelaxed();
@@ -1329,7 +1336,9 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitFusedCoordinator(
 
   // === PROLOGUE SECTION ===
   if (need_prologue) {
-    const bool emit_deps = profiling_enabled;
+    // See the matching size-computation block above: deps are always polled
+    // when a prologue is being built, independent of profiling_enabled.
+    const bool emit_deps = true;
 
     if (emit_deps) {
       for (size_t i = 0; i < dep_signals.size(); ++i) {
