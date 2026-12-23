@@ -144,6 +144,9 @@ set_target_properties(hsakmt PROPERTIES
 endif()
 
 if (BUILD_THUNK_VIRTIO)
+  if (BUILD_TESTING)
+    enable_testing()
+  endif()
   add_rocm_subdir(libhsakmt/src/virtio "${THUNK_VIRTIO_DEFINITIONS}")
 endif()
 

@@ -88,3 +88,24 @@ target_include_directories ( ${HSAKMT_VIRTIO_TARGET} PRIVATE ${DRM_INCLUDE_DIRS}
 
 target_link_libraries ( ${HSAKMT_VIRTIO_TARGET}
     PRIVATE ${DRM_LDFLAGS} ${DRM_AMDGPU_LDFLAGS} pthread rt c ${CMAKE_DL_LIBS} )
+
+if(BUILD_TESTING)
+    add_executable(test_response_ring tests/test_response_ring.c)
+    target_include_directories(test_response_ring PRIVATE
+        . .. ../../include ../../include/hsakmt/linux include/linux)
+    target_link_libraries(test_response_ring PRIVATE ${HSAKMT_VIRTIO_TARGET} hsakmt
+        PkgConfig::DRM PkgConfig::DRM_AMDGPU pthread)
+    target_link_options(test_response_ring PRIVATE
+        -Wl,--wrap=virtio_gpu_exec_cmd -Wl,--wrap=virtio_gpu_release_rsp)
+    add_test(NAME virtio_response_ring COMMAND test_response_ring)
+    set_tests_properties(virtio_response_ring PROPERTIES TIMEOUT 10)
+
+    add_executable(test_execbuffer tests/test_execbuffer.c)
+    target_include_directories(test_execbuffer PRIVATE . include/linux)
+    target_link_libraries(test_execbuffer PRIVATE ${HSAKMT_VIRTIO_TARGET} hsakmt
+        PkgConfig::DRM PkgConfig::DRM_AMDGPU pthread)
+    target_link_options(test_execbuffer PRIVATE -Wl,--wrap=drmIoctl)
+    add_test(NAME virtio_execbuffer COMMAND test_execbuffer)
+    add_test(NAME virtio_execbuffer_copy_fault COMMAND test_execbuffer copy-fault)
+    set_tests_properties(virtio_execbuffer virtio_execbuffer_copy_fault PROPERTIES TIMEOUT 10)
+endif()
